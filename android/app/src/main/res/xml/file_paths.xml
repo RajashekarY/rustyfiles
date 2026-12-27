@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Other apps get one file at a time, when the user opens or shares it. Only the storages are in here (SD cards have no
+         element of their own), and the folder that members of archives are opened from: never the app's own data. -->
+    <root-path name="storage" path="storage/" />
+    <cache-path name="opened" path="opened/" />
+</paths>

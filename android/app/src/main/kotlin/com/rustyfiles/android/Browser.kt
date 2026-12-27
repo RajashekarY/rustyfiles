@@ -1,0 +1,404 @@
+package com.rustyfiles.android
+
+import android.app.Application
+import android.content.Context
+import android.media.MediaScannerConnection
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.edit
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.rustyfiles.core.Archive
+import com.rustyfiles.core.ArchiveException
+import com.rustyfiles.core.ArchiveFormat
+import com.rustyfiles.core.Failure
+import com.rustyfiles.core.FileItem
+import com.rustyfiles.core.FsException
+import com.rustyfiles.core.JobOutcome
+import com.rustyfiles.core.ListOptions
+import com.rustyfiles.core.SearchJob
+import com.rustyfiles.core.SortColumn
+import com.rustyfiles.core.TrashItem
+import com.rustyfiles.core.createFolder
+import com.rustyfiles.core.isArchive
+import com.rustyfiles.core.listFolder
+import com.rustyfiles.core.rename
+import com.rustyfiles.core.startCompress
+import com.rustyfiles.core.startCopy
+import com.rustyfiles.core.startExtract
+import com.rustyfiles.core.startMove
+import com.rustyfiles.core.startTrashDelete
+import com.rustyfiles.core.trashItems
+import com.rustyfiles.core.trashPut
+import com.rustyfiles.core.trashRestore
+import java.io.File
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+/** What is on its way to another folder, until it is pasted. */
+sealed interface Clip {
+    val paths: List<String>
+
+    data class Files(override val paths: List<String>, val move: Boolean) : Clip
+
+    data class Members(val archive: String, val password: String?, override val paths: List<String>) : Clip
+}
+
+/** An item in the trash and the storage it is in the trash of. */
+data class Trashed(val root: String, val item: TrashItem)
+
+/** A line at the bottom of the screen; [undo] is offered with it. */
+class Note(val text: String, val undo: (() -> Unit)? = null)
+
+class Browser(app: Application) : AndroidViewModel(app) {
+    private val context: Context get() = getApplication()
+    private val settings = app.getSharedPreferences("browser", Context.MODE_PRIVATE)
+
+    private val stack = mutableStateListOf<Place>(Place.Home)
+    val place get() = stack.last()
+
+    var volumes by mutableStateOf(emptyList<Volume>())
+        private set
+    var items by mutableStateOf(emptyList<FileItem>())
+        private set
+    var trash by mutableStateOf(emptyList<Trashed>())
+        private set
+    var loading by mutableStateOf(false)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+
+    /** Paths; in the trash, ids. */
+    var selection by mutableStateOf(emptySet<String>())
+        private set
+    var clip by mutableStateOf<Clip?>(null)
+        private set
+    var note by mutableStateOf<Note?>(null)
+
+    var options by mutableStateOf(
+        ListOptions(
+            column = SortColumn.entries.getOrElse(settings.getInt("sort", 0)) { SortColumn.NAME },
+            ascending = settings.getBoolean("ascending", true),
+            showHidden = settings.getBoolean("hidden", false),
+        ),
+    )
+        private set
+    var grid by mutableStateOf(settings.getBoolean("grid", false))
+        private set
+
+    private var loadingJob: Job? = null
+
+    /** The archive that is open, so that going through its folders does not read it again. */
+    private var archive: Triple<String, String?, Archive>? = null
+
+    init {
+        viewModelScope.launch { Jobs.ended.drop(1).collect { refresh() } }
+    }
+
+    // ---- going around
+
+    fun go(to: Place) {
+        // one step back leaves the search, however many letters were typed
+        if (place is Place.Search && to is Place.Search) stack[stack.lastIndex] = to else stack += to
+        show()
+    }
+
+    /** False at the start: the app closes. */
+    fun back(): Boolean {
+        if (selection.isNotEmpty()) {
+            selection = emptySet()
+            return true
+        }
+        if (stack.size == 1) return false
+        stack.removeAt(stack.lastIndex)
+        show()
+        return true
+    }
+
+    private fun show() {
+        selection = emptySet()
+        items = emptyList()
+        trash = emptyList()
+        refresh()
+    }
+
+    fun refresh() {
+        loadingJob?.cancel()
+        val here = place
+        loadingJob = viewModelScope.launch {
+            error = null
+            // (a quick folder does not flash a spinner)
+            val spinner = launch {
+                delay(200)
+                loading = true
+            }
+            try {
+                volumes = withContext(Dispatchers.IO) { Storage.volumes(context) }
+                when (here) {
+                    Place.Home -> {}
+                    is Place.Folder -> items = withContext(Dispatchers.IO) { listFolder(here.path, options) }
+                    is Place.InArchive -> items = withContext(Dispatchers.IO) { opened(here).folder(here.inner, options) }
+                    is Place.Search -> search(here)
+                    Place.Trash -> trash = withContext(Dispatchers.IO) {
+                        volumes.flatMap { v -> trashItems(v.path).map { Trashed(v.path, it) } }.sortedByDescending { it.item.deletedMs }
+                    }
+                }
+                val there = if (here == Place.Trash) trash.map { it.key } else items.map { it.path }
+                if (selection.isNotEmpty()) selection = selection intersect there.toSet()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: ArchiveException.PasswordNeeded) {
+                here as Place.InArchive
+                Jobs.locked.value = Locked(File(here.file).name, wrong = here.password != null) { password ->
+                    if (place == here) {
+                        stack[stack.lastIndex] = here.copy(password = password)
+                        refresh()
+                    }
+                }
+            } catch (e: Exception) {
+                items = emptyList()
+                error = textOf(e)
+            } finally {
+                spinner.cancel()
+                loading = false
+            }
+        }
+    }
+
+    private fun opened(at: Place.InArchive): Archive {
+        archive?.let { (file, password, open) -> if (file == at.file && password == at.password) return open }
+        return Archive.open(at.file, at.password).also { archive = Triple(at.file, at.password, it) }
+    }
+
+    private suspend fun search(at: Place.Search) {
+        // (while the text is still being typed, no walk of the whole storage for each letter)
+        delay(250)
+        val job = SearchJob.start(at.root, at.query, options.showHidden)
+        try {
+            do {
+                val done = job.isDone()
+                items = withContext(Dispatchers.Default) { job.hits().sortedWith(compareBy({ !it.isDir }, { it.name.lowercase() })) }
+                if (!done) delay(300)
+            } while (!done)
+        } finally {
+            job.cancel()
+        }
+    }
+
+    fun sort(column: SortColumn) {
+        // the first tap on a column: names from A, the newest and the biggest first
+        val ascending = if (column == options.column) !options.ascending else column == SortColumn.NAME || column == SortColumn.KIND
+        set(options.copy(column = column, ascending = ascending))
+    }
+
+    fun toggleHidden() = set(options.copy(showHidden = !options.showHidden))
+
+    private fun set(new: ListOptions) {
+        options = new
+        settings.edit {
+            putInt("sort", new.column.ordinal)
+            putBoolean("ascending", new.ascending)
+            putBoolean("hidden", new.showHidden)
+        }
+        refresh()
+    }
+
+    fun toggleGrid() {
+        grid = !grid
+        settings.edit { putBoolean("grid", grid) }
+    }
+
+    // ---- the items
+
+    fun open(item: FileItem) {
+        val here = place
+        when {
+            here is Place.InArchive && item.isDir -> go(here.copy(inner = item.path))
+            here is Place.InArchive -> openMember(here, item)
+            item.isDir -> go(Place.Folder(item.path))
+            isArchive(item.path) -> go(Place.InArchive(item.path, "", null))
+            !Storage.open(context, item.path) -> note = Note(context.getString(R.string.error_no_app))
+        }
+    }
+
+    /** Another app can only open a file: the member is written into the cache first. */
+    private fun openMember(at: Place.InArchive, item: FileItem) {
+        viewModelScope.launch {
+            val dir = File(context.cacheDir, "${App.OPENED}/${UUID.randomUUID()}")
+            // the limit the desktop app has for what it unpacks by itself
+            val job = startExtract(at.file, at.password, listOf(item.path), dir.path, (1uL shl 30))
+            loading = true
+            try {
+                while (job.outcome() == null) delay(50)
+            } finally {
+                job.cancel()
+                loading = false
+            }
+            when (val outcome = job.outcome()) {
+                is JobOutcome.Finished -> when {
+                    outcome.failures.isNotEmpty() -> Jobs.failures.update { it + outcome.failures }
+                    // the names inside were made safe for the disk: the one file that was written is the one asked for
+                    else -> dir.walk().firstOrNull { it.isFile }?.let {
+                        if (!Storage.open(context, it.path)) note = Note(context.getString(R.string.error_no_app))
+                    }
+                }
+                is JobOutcome.PasswordNeeded -> Jobs.locked.value = Locked(File(at.file).name, wrong = at.password != null) { password ->
+                    // the folder was listed without it; from here on it is known
+                    val unlocked = at.copy(password = password)
+                    if (place == at) stack[stack.lastIndex] = unlocked
+                    openMember(unlocked, item)
+                }
+                else -> {}
+            }
+        }
+    }
+
+    fun toggle(key: String) {
+        selection = if (key in selection) selection - key else selection + key
+    }
+
+    fun selectAll() {
+        selection = (if (place == Place.Trash) trash.map { it.key } else items.map { it.path }).toSet()
+    }
+
+    fun clearSelection() {
+        selection = emptySet()
+    }
+
+    val selectedItems get() = items.filter { it.path in selection }
+
+    fun take(move: Boolean) {
+        val here = place
+        val paths = selection.toList()
+        clip = if (here is Place.InArchive) Clip.Members(here.file, here.password, paths) else Clip.Files(paths, move)
+        selection = emptySet()
+    }
+
+    fun dropClip() {
+        clip = null
+    }
+
+    fun paste() {
+        val dest = (place as? Place.Folder)?.path ?: return
+        when (val c = clip ?: return) {
+            is Clip.Files ->
+                if (c.move) Jobs.start(context, R.string.job_move) { startMove(c.paths, dest) }
+                else Jobs.start(context, R.string.job_copy) { startCopy(c.paths, dest) }
+            is Clip.Members ->
+                Jobs.start(context, R.string.job_extract, File(c.archive).name, c.password) { startExtract(c.archive, it, c.paths, dest, null) }
+        }
+        clip = null
+    }
+
+    fun extractHere(file: String) {
+        selection = emptySet()
+        Jobs.start(context, R.string.job_extract, File(file).name, null) {
+            startExtract(file, it, emptyList(), file.substringBeforeLast('/'), null)
+        }
+    }
+
+    fun compress(name: String, format: ArchiveFormat, password: String?) {
+        val paths = selection.toList()
+        val dest = (place as? Place.Folder)?.path ?: return
+        selection = emptySet()
+        Jobs.start(context, R.string.job_compress) { startCompress(paths, dest, name, format, password) }
+    }
+
+    fun share() {
+        val files = selectedItems.filter { !it.isDir }.map { it.path }
+        if (files.isNotEmpty() && !Storage.share(context, files)) note = Note(context.getString(R.string.error_no_app))
+        selection = emptySet()
+    }
+
+    /** Null when it is done, or what to tell the user in the dialog, which stays open. */
+    suspend fun makeFolder(name: String): String? = attempt { createFolder((place as Place.Folder).path, name) }
+
+    suspend fun giveName(item: FileItem, name: String): String? =
+        attempt { listOf(item.path, rename(item.path, name)).also { scan(it) } }.also { if (it == null) selection = emptySet() }
+
+    private suspend fun attempt(work: () -> Unit): String? =
+        try {
+            withContext(Dispatchers.IO) { work() }
+            refresh()
+            null
+        } catch (e: FsException) {
+            textOf(e)
+        }
+
+    private fun scan(paths: List<String>) = MediaScannerConnection.scanFile(context, paths.toTypedArray(), null, null)
+
+    // ---- the trash
+
+    fun delete() {
+        val paths = selection.toList()
+        selection = emptySet()
+        viewModelScope.launch {
+            // search results can lie on any storage
+            val byRoot = paths.groupBy { p -> volumes.map { it.path }.filter { p.startsWith("$it/") }.maxByOrNull { it.length } }
+            val done = ArrayList<Pair<String, List<String>>>()
+            val failed = ArrayList<Failure>()
+            withContext(Dispatchers.IO) {
+                for ((root, items) in byRoot) {
+                    try {
+                        val result = trashPut(root ?: throw FsException.Other("", context.getString(R.string.error_storage)), items)
+                        done += root to result.done
+                        failed += result.failures
+                    } catch (_: FsException) {
+                        failed += items.map { Failure(it, context.getString(R.string.error_storage)) }
+                    }
+                }
+                scan(paths)
+            }
+            Jobs.failures.update { it + failed }
+            val count = done.sumOf { it.second.size }
+            if (count > 0) note = Note(context.resources.getQuantityString(R.plurals.trashed, count, count)) { restore(done) }
+            refresh()
+        }
+    }
+
+    fun restoreSelected() {
+        val chosen = trash.filter { it.key in selection }.groupBy({ it.root }, { it.item.id }).toList()
+        selection = emptySet()
+        restore(chosen)
+    }
+
+    private fun restore(ids: List<Pair<String, List<String>>>) {
+        viewModelScope.launch {
+            val results = withContext(Dispatchers.IO) { ids.map { (root, list) -> trashRestore(root, list) } }
+            val done = results.flatMap { it.done }
+            scan(done)
+            Jobs.failures.update { it + results.flatMap { r -> r.failures } }
+            if (done.isNotEmpty()) note = Note(context.resources.getQuantityString(R.plurals.restored, done.size, done.size))
+            refresh()
+        }
+    }
+
+    /** What is selected in the trash, or all of it. */
+    fun deleteForever() {
+        val chosen = trash.filter { selection.isEmpty() || it.key in selection }.groupBy({ it.root }, { it.item.id })
+        selection = emptySet()
+        for ((root, ids) in chosen) Jobs.start(context, R.string.job_delete) { startTrashDelete(root, ids) }
+    }
+
+    private fun textOf(e: Exception): String = when (e) {
+        is FsException.NotFound -> context.getString(R.string.error_not_found)
+        is FsException.PermissionDenied -> context.getString(R.string.error_permission)
+        is FsException.Exists -> context.getString(R.string.error_exists)
+        is FsException.InvalidName -> e.detail
+        is FsException.Other -> e.detail
+        is ArchiveException.Failed -> e.detail
+        else -> e.message ?: e.toString()
+    }
+}
+
+/** Two storages can have used the same id. */
+val Trashed.key get() = "$root|${item.id}"

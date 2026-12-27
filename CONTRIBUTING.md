@@ -47,6 +47,9 @@ cargo run -p rf-app --bin rustyfiles -- C:\some\folder
 The macOS app (`macos/`, `crates/rf-mac`) is built on a Mac only; it is not part of the Windows
 workspace.
 
+The Android app (`android/`, `crates/rf-mobile`) is a workspace of its own too: see
+[android/README.md](android/README.md).
+
 ## Pull requests
 
 Working with an AI coding tool? Point it at [AGENTS.md](AGENTS.md) first: the same rules, written for it.

@@ -1,0 +1,40 @@
+# The Rust core of rustyfiles for phones, exposed to the Android app (android/) through UniFFI. Nothing in it is
+# Android's own, so that an iOS app can stand on the same crate.
+# A workspace of its own, like rf-mac: the Windows workspace at the repository root leaves it out.
+[workspace]
+
+[package]
+name = "rf-mobile"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "The Rust core of rustyfiles for phones, exposed to the apps through UniFFI"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "lib"]
+name = "rf_mobile"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+# only the generator needs uniffi's command line; the library on the phone does not carry it
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+rf-core = { path = "../rf-core" }
+rf-archive = { path = "../rf-archive" }
+rayon = "1"
+thiserror = "2"
+anyhow = "1"
+uniffi = "0.32"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
