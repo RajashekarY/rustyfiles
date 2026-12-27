@@ -59,17 +59,27 @@ object Storage {
         }
     }
 
+    /** The most an extraction into [folder] may write: it leaves the phone some room, whatever the archive says it holds. */
+    fun roomIn(folder: String): ULong = runCatching { StatFs(folder).availableBytes - 200_000_000 }.getOrDefault(0).coerceAtLeast(0).toULong()
+
     fun mimeOf(name: String): String =
         MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "*/*"
 
     private fun uri(context: Context, path: String) = FileProvider.getUriForFile(context, "${context.packageName}.files", File(path))
 
-    /** Opens the file in the app the user has for it; false when there is none. */
+    /** Opens the file in the app the user has for it, to read and not to change it; false when there is none. */
     fun open(context: Context, path: String): Boolean {
         val view = Intent(Intent.ACTION_VIEW)
             .setDataAndType(uri(context, path), mimeOf(path))
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         return start(context, view)
+    }
+
+    /** Lets the user choose the app, also where one is set for this kind of file. */
+    fun openWith(context: Context, path: String): Boolean {
+        val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri(context, path), mimeOf(path))
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        return start(context, Intent.createChooser(view, null))
     }
 
     fun share(context: Context, paths: List<String>): Boolean {

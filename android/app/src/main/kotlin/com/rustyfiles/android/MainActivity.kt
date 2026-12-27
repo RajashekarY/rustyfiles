@@ -50,6 +50,7 @@ class MainActivity : ComponentActivity() {
                     if (access) {
                         AskForNotifications()
                         BrowserScreen(browser) { finish() }
+                        browser.viewing?.let { Viewer(browser, it) }
                     } else {
                         AccessScreen { access = Storage.hasAccess(this) }
                     }
@@ -62,7 +63,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         access = Storage.hasAccess(this)
-        if (access) browser.refresh()
+        if (access) browser.resume()
     }
 }
 
@@ -100,8 +101,8 @@ private fun Theme(content: @Composable () -> Unit) {
     val ember = Color(0xFFD9480F)
     val colors = when {
         Build.VERSION.SDK_INT >= 31 -> if (dark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-        dark -> darkColorScheme(primary = Color(0xFFFF8A3D))
-        else -> lightColorScheme(primary = ember)
+        dark -> darkColorScheme(primary = Color(0xFFFF8A3D), primaryContainer = Color(0xFF6B2A08), onPrimaryContainer = Color(0xFFFFDBCC))
+        else -> lightColorScheme(primary = ember, primaryContainer = Color(0xFFFFDBCC), onPrimaryContainer = Color(0xFF3A0F00))
     }
     MaterialTheme(colors, content = content)
 }

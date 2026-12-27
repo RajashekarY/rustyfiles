@@ -4,15 +4,15 @@
 //! `files/` under a number, and `info/` says where it came from, in the desktop's `.trashinfo` format (rf-core).
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use rf_core::freedesktop_trash::{deletion_date_now, deletion_date_to_unix_ms, format_trashinfo, parse_trashinfo};
 
 use crate::job::{Failure, Job, JobOutcome, finished};
-use crate::ops::{free_path, is_there, paths, remove};
-use crate::FsError;
+use crate::ops::{NAMING, free_path, is_there, paths, remove};
+use crate::{FileKind, FsError};
 
 pub(crate) const DIR: &str = ".rustyfiles-trash";
 
@@ -25,6 +25,7 @@ pub struct TrashItem {
     /// Unix time in milliseconds, 0 = unknown.
     pub deleted_ms: i64,
     pub is_dir: bool,
+    pub kind: FileKind,
     /// Bytes; 0 for folders.
     pub size: u64,
 }
@@ -45,6 +46,14 @@ impl Bin {
     fn of(root: &str) -> Bin {
         let dir = Path::new(root).join(DIR);
         Bin { files: dir.join("files"), info: dir.join("info") }
+    }
+
+    /// All of it is folders. A link that another app put in their place would have the files it leads to shown as deleted,
+    /// and deleted with them.
+    fn is_real(&self) -> bool {
+        [self.files.parent(), Some(&*self.files), Some(&*self.info)]
+            .into_iter()
+            .all(|d| d.and_then(|d| fs::symlink_metadata(d).ok()).is_some_and(|m| m.is_dir()))
     }
 
     fn info_of(&self, id: &str) -> PathBuf {
@@ -82,6 +91,9 @@ pub fn trash_put(root: String, items: Vec<String>) -> Result<TrashResult, FsErro
     for dir in [&bin.files, &bin.info] {
         fs::create_dir_all(dir).map_err(|e| FsError::from_io(dir, e))?;
     }
+    if !bin.is_real() {
+        return Err(FsError::PermissionDenied { path: bin.files.display().to_string() });
+    }
     // deleted photos do not stay in the gallery
     File::create(Path::new(&root).join(DIR).join(".nomedia")).ok();
     let mut result = TrashResult { done: Vec::new(), failures: Vec::new() };
@@ -110,7 +122,7 @@ pub fn trash_put(root: String, items: Vec<String>) -> Result<TrashResult, FsErro
 #[uniffi::export]
 pub fn trash_items(root: String) -> Vec<TrashItem> {
     let bin = Bin::of(&root);
-    let Ok(files) = fs::read_dir(&bin.files) else { return Vec::new() };
+    let Some(files) = bin.is_real().then(|| fs::read_dir(&bin.files).ok()).flatten() else { return Vec::new() };
     let mut items: Vec<TrashItem> = files
         .flatten()
         .filter_map(|f| {
@@ -123,6 +135,7 @@ pub fn trash_items(root: String) -> Vec<TrashItem> {
                 original_path: path.display().to_string(),
                 deleted_ms: deletion_date_to_unix_ms(&date),
                 is_dir: meta.is_dir(),
+                kind: crate::kind::of(&path.extension().unwrap_or_default().to_string_lossy().to_lowercase()),
                 size: if meta.is_dir() { 0 } else { meta.len() },
                 id,
             })
@@ -133,7 +146,10 @@ pub fn trash_items(root: String) -> Vec<TrashItem> {
 }
 
 fn origin(bin: &Bin, id: &str) -> Option<(PathBuf, String)> {
-    parse_trashinfo(&fs::read_to_string(bin.info_of(id)).ok()?)
+    // (ours are a path long; another app may have put a huge one there)
+    let mut text = String::new();
+    File::open(bin.info_of(id)).ok()?.take(16 << 10).read_to_string(&mut text).ok()?;
+    parse_trashinfo(&text)
 }
 
 /// Puts items back where they came from; beside what has their name by now.
@@ -145,7 +161,7 @@ pub fn trash_restore(root: String, ids: Vec<String>) -> TrashResult {
         let mut name = PathBuf::from(&id);
         let mut restore = || {
             let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
-            let item = bin.item(&id).filter(|p| is_there(p)).ok_or_else(invalid)?;
+            let item = bin.item(&id).filter(|p| bin.is_real() && is_there(p)).ok_or_else(invalid)?;
             let (original, _) = origin(&bin, &id).ok_or_else(invalid)?;
             name.clone_from(&original);
             // Every app that may write to the storage can write the info file too: it must not send a file elsewhere.
@@ -154,6 +170,7 @@ pub fn trash_restore(root: String, ids: Vec<String>) -> TrashResult {
             }
             let (dir, file) = original.parent().zip(original.file_name().and_then(|n| n.to_str())).ok_or_else(invalid)?;
             fs::create_dir_all(dir)?;
+            let _naming = NAMING.lock();
             let target = free_path(dir, file);
             fs::rename(item, &target)?;
             fs::remove_file(bin.info_of(&id)).ok();
@@ -177,7 +194,7 @@ pub fn start_trash_delete(root: String, ids: Vec<String>) -> Arc<Job> {
             if state.is_cancelled() {
                 return JobOutcome::Cancelled;
             }
-            let Some(item) = bin.item(id) else { continue };
+            let Some(item) = bin.item(id).filter(|_| bin.is_real()) else { continue };
             match remove(&item) {
                 Ok(()) => {
                     fs::remove_file(bin.info_of(id)).ok();
@@ -253,6 +270,18 @@ mod tests {
             assert_eq!(trash_restore(root.clone(), put.done.clone()).failures.len(), 1);
         }
         assert_eq!(trash_items(root).len(), 1);
+    }
+
+    #[test]
+    fn a_link_in_the_place_of_the_trash_leads_nowhere() {
+        let (t, root) = storage();
+        let docs = t.path().join("docs");
+        fs::create_dir_all(t.path().join(DIR).join("info")).unwrap();
+        std::os::unix::fs::symlink(&docs, t.path().join(DIR).join("files")).unwrap();
+        assert!(trash_items(root.clone()).is_empty());
+        start_trash_delete(root.clone(), vec!["ä b.txt".into()]).wait();
+        assert!(trash_put(root, vec![docs.join("ä b.txt").display().to_string()]).is_err());
+        assert!(docs.join("ä b.txt").exists());
     }
 
     #[test]

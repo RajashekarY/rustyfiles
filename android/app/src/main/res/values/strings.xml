@@ -18,6 +18,32 @@
     <string name="movies">Movies</string>
     <string name="trash">Trash</string>
 
+    <string name="images">Images</string>
+    <string name="videos">Videos</string>
+    <string name="audio">Audio</string>
+    <string name="archives">Archives</string>
+    <string name="apps">APK files</string>
+    <string name="recent">Recent files</string>
+    <string name="largest">Largest files</string>
+    <string name="favourites">Favourites</string>
+    <string name="favourite_add">Add to favourites</string>
+    <string name="favourite_remove">Remove from favourites</string>
+    <string name="usage">What takes the space</string>
+    <string name="usage_rest">System, apps and their data</string>
+    <string name="counting">Counting…</string>
+
+    <string name="details">Details</string>
+    <string name="open_with">Open with…</string>
+    <string name="show_in_folder">Show in its folder</string>
+    <string name="detail_folder">Folder</string>
+    <string name="detail_size">Size</string>
+    <string name="detail_exact">%1$s (%2$s bytes)</string>
+    <string name="detail_contents">Contents</string>
+    <string name="detail_changed">Changed</string>
+    <string name="detail_type">Type</string>
+    <string name="detail_pixels">Dimensions</string>
+    <string name="cannot_show">This file cannot be shown here.</string>
+
     <string name="back">Back</string>
     <string name="more">More</string>
     <string name="search">Search</string>
@@ -39,6 +65,7 @@
     <string name="rename">Rename</string>
     <string name="share">Share</string>
     <string name="select_all">Select all</string>
+    <string name="deselect_all">Deselect all</string>
     <string name="clear_selection">Clear selection</string>
     <string name="compress">Compress…</string>
     <string name="extract_here">Extract here</string>
@@ -75,6 +102,14 @@
     <string name="job_compress">Compressing</string>
     <string name="job_channel">Copying and other work</string>
 
+    <plurals name="files">
+        <item quantity="one">%1$d file</item>
+        <item quantity="other">%1$d files</item>
+    </plurals>
+    <plurals name="folders">
+        <item quantity="one">%1$d folder</item>
+        <item quantity="other">%1$d folders</item>
+    </plurals>
     <plurals name="items">
         <item quantity="one">%1$d item</item>
         <item quantity="other">%1$d items</item>

@@ -66,7 +66,7 @@ impl Job {
     pub(crate) fn start(work: impl FnOnce(&State) -> JobOutcome + Send + 'static) -> Arc<Job> {
         let state = Arc::new(State::default());
         let on_thread = state.clone();
-        let thread = std::thread::Builder::new().name("rf-job".into()).spawn(move || {
+        let thread = std::thread::Builder::new().name("rf-job".into()).stack_size(crate::DEEP).spawn(move || {
             // a panic (a damaged archive, say) has to end the job too: without an outcome the app would wait for ever
             let outcome = catch_unwind(AssertUnwindSafe(|| work(&on_thread)))
                 .unwrap_or_else(|_| failed(Path::new(""), "internal error"));

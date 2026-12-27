@@ -37,7 +37,7 @@ impl SearchJob {
         let thread = std::thread::Builder::new().name("rf-search".into()).spawn(move || {
             let filter = rf_core::namefilter::parse(&query);
             if filter != NameFilter::default() {
-                walk(Path::new(&root), &filter, show_hidden, &s);
+                crate::walkers().install(|| walk(Path::new(&root), 0, &filter, show_hidden, &s));
             }
             s.done.store(true, Relaxed);
         });
@@ -76,8 +76,8 @@ fn matches(f: &NameFilter, name: &str) -> bool {
         }
 }
 
-fn walk(dir: &Path, filter: &NameFilter, show_hidden: bool, s: &Shared) {
-    if s.cancelled.load(Relaxed) {
+fn walk(dir: &Path, depth: usize, filter: &NameFilter, show_hidden: bool, s: &Shared) {
+    if depth > crate::MAX_DEPTH || s.cancelled.load(Relaxed) {
         return;
     }
     let Ok(inside) = std::fs::read_dir(dir) else { return };
@@ -104,7 +104,7 @@ fn walk(dir: &Path, filter: &NameFilter, show_hidden: bool, s: &Shared) {
             below.push(path);
         }
     }
-    below.par_iter().for_each(|d| walk(d, filter, show_hidden, s));
+    below.par_iter().for_each(|d| walk(d, depth + 1, filter, show_hidden, s));
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@ import android.text.format.DateUtils
 import android.text.format.Formatter
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -32,6 +33,7 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -54,6 +56,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -62,6 +65,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -70,6 +74,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -77,10 +82,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.rustyfiles.core.FileItem
+import com.rustyfiles.core.FileKind
 import com.rustyfiles.core.SortColumn
 import java.io.File
 
-private enum class Ask { NEW_FOLDER, RENAME, COMPRESS, DELETE_FOREVER }
+private enum class Ask { NEW_FOLDER, RENAME, COMPRESS, DETAILS, DELETE_FOREVER }
 
 @Composable
 fun BrowserScreen(b: Browser, onLeave: () -> Unit) {
@@ -105,10 +111,10 @@ fun BrowserScreen(b: Browser, onLeave: () -> Unit) {
         topBar = {
             Column {
                 Bar(b) { ask = it }
-                if (b.place is Place.Folder || b.place is Place.InArchive) Crumbs(b)
+                if (b.place is Place.Folder || b.place is Place.InArchive || b.place is Place.Usage) Crumbs(b)
             }
         },
-        bottomBar = { Bottom(b) },
+        bottomBar = { Bottom(b) { ask = it } },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         Column(Modifier.padding(padding).fillMaxSize()) {
@@ -121,7 +127,8 @@ fun BrowserScreen(b: Browser, onLeave: () -> Unit) {
                 b.items.isEmpty() -> if (!b.loading && (place !is Place.Search || place.query.isNotBlank())) {
                     Message(stringResource(if (place is Place.Search) R.string.no_hits else R.string.empty_folder))
                 }
-                b.grid -> Grid(b, grids.getOrPut(place) { LazyGridState() })
+                place is Place.Usage -> UsageList(b, place, lists.getOrPut(place) { LazyListState() })
+                b.grid && place != Place.Largest -> Grid(b, grids.getOrPut(place) { LazyGridState() })
                 else -> Rows(b, lists.getOrPut(place) { LazyListState() })
             }
         }
@@ -140,6 +147,7 @@ fun BrowserScreen(b: Browser, onLeave: () -> Unit) {
                 ?: (b.place as? Place.Folder)?.path?.substringAfterLast('/').orEmpty()
             CompressDialog(start, close, b::compress)
         }
+        Ask.DETAILS -> b.selectedItems.takeIf { it.isNotEmpty() }?.let { DetailsDialog(it, close) }
         Ask.DELETE_FOREVER -> DeleteDialog(b.selection.size.takeIf { it > 0 } ?: b.trash.size, close, b::deleteForever)
         null -> {}
     }
@@ -159,7 +167,11 @@ private fun Bar(b: Browser, ask: (Ask) -> Unit) {
         TopAppBar(
             title = { Text(pluralStringResource(R.plurals.selected, b.selection.size, b.selection.size), maxLines = 1) },
             navigationIcon = { Button(R.drawable.ic_x, R.string.clear_selection, b::clearSelection) },
-            actions = { SelectionActions(b, ask) },
+            actions = {
+                if (b.allSelected) TextButton(b::clearSelection) { Text(stringResource(R.string.deselect_all)) }
+                else TextButton(b::selectAll) { Text(stringResource(R.string.select_all)) }
+            },
+            colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
         )
         return
     }
@@ -169,6 +181,10 @@ private fun Bar(b: Browser, ask: (Ask) -> Unit) {
                 is Place.Search -> SearchField(place, b)
                 Place.Home -> Text(stringResource(R.string.app_name))
                 Place.Trash -> Text(stringResource(R.string.trash))
+                Place.Recent -> Text(stringResource(R.string.recent))
+                Place.Largest -> Text(stringResource(R.string.largest))
+                is Place.Kind -> Text(stringResource(nameOf(place.kind)))
+                is Place.Usage -> Text(stringResource(R.string.usage))
                 else -> Text(crumbs(place, b.names).last().name, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         },
@@ -186,49 +202,67 @@ private fun Bar(b: Browser, ask: (Ask) -> Unit) {
                 }
                 Place.Home -> Button(R.drawable.ic_search, R.string.search) { b.go(Place.Search(Environment.getExternalStorageDirectory().path, "")) }
                 Place.Trash -> if (b.trash.isNotEmpty()) TextButton({ ask(Ask.DELETE_FOREVER) }) { Text(stringResource(R.string.empty_trash)) }
-                is Place.Search -> {}
+                is Place.Kind -> ViewMenu(b)
+                Place.Recent, Place.Largest -> if (b.items.isNotEmpty()) TextButton(b::selectAll) { Text(stringResource(R.string.select_all)) }
+                is Place.Search, is Place.Usage -> {}
             }
         },
     )
 }
 
+/** What can be done with the selected items: named, and at the bottom, where a thumb reaches. */
 @Composable
-private fun RowScope.SelectionActions(b: Browser, ask: (Ask) -> Unit) {
+private fun SelectionActions(b: Browser, ask: (Ask) -> Unit) = Row(Modifier.fillMaxWidth()) {
     val place = b.place
     if (place == Place.Trash) {
-        Button(R.drawable.ic_undo_2, R.string.restore, b::restoreSelected)
-        Button(R.drawable.ic_trash, R.string.delete_forever) { ask(Ask.DELETE_FOREVER) }
-        Button(R.drawable.ic_copy_check, R.string.select_all, b::selectAll)
-        return
+        Action(R.drawable.ic_undo_2, R.string.restore, onClick = b::restoreSelected)
+        Action(R.drawable.ic_trash, R.string.delete_forever) { ask(Ask.DELETE_FOREVER) }
+        return@Row
     }
     if (place is Place.InArchive) {
-        Button(R.drawable.ic_download, R.string.extract) { b.take(move = false) }
-        Button(R.drawable.ic_copy_check, R.string.select_all, b::selectAll)
-        return
+        Action(R.drawable.ic_download, R.string.extract) { b.take(move = false) }
+        return@Row
     }
     val items = b.selectedItems
-    Button(R.drawable.ic_copy, R.string.copy) { b.take(move = false) }
-    Button(R.drawable.ic_scissors, R.string.move) { b.take(move = true) }
-    Button(R.drawable.ic_trash, R.string.delete, b::delete)
-    Menu { close ->
+    Action(R.drawable.ic_copy, R.string.copy) { b.take(move = false) }
+    Action(R.drawable.ic_scissors, R.string.move) { b.take(move = true) }
+    Action(R.drawable.ic_trash, R.string.delete, onClick = b::delete)
+    Action(R.drawable.ic_share_2, R.string.share, items.any { !it.isDir }, b::share)
+    Menu(Modifier.weight(1f), { open -> Row { Action(R.drawable.ic_ellipsis, R.string.more, onClick = open) } }) { close ->
         @Composable
         fun entry(icon: Int, text: Int, onClick: () -> Unit) = MenuEntry(icon, text) { close(); onClick() }
-        entry(R.drawable.ic_copy_check, R.string.select_all, b::selectAll)
-        if (items.any { !it.isDir }) entry(R.drawable.ic_share_2, R.string.share, b::share)
-        if (items.size == 1) entry(R.drawable.ic_pencil, R.string.rename) { ask(Ask.RENAME) }
+        val one = items.singleOrNull()
+        if (one != null && !one.isDir) entry(R.drawable.ic_external_link, R.string.open_with) { b.openWith(one.path); b.clearSelection() }
+        if (one != null && place.isGathered) entry(R.drawable.ic_folder, R.string.show_in_folder) { b.showInFolder(one) }
+        if (one != null && one.isDir) entry(R.drawable.ic_star, favouriteText(b, one.path)) { b.toggleFavourite(one.path); b.clearSelection() }
+        if (one != null) entry(R.drawable.ic_pencil, R.string.rename) { ask(Ask.RENAME) }
         // (search results lie in many folders: there is no "here")
         if (place is Place.Folder) {
             entry(R.drawable.ic_archive, R.string.compress) { ask(Ask.COMPRESS) }
-            val file = items.singleOrNull()
-            if (file != null && !file.isDir && com.rustyfiles.core.isArchive(file.path)) {
-                entry(R.drawable.ic_download, R.string.extract_here) { b.extractHere(file.path) }
+            if (one != null && !one.isDir && com.rustyfiles.core.isArchive(one.path)) {
+                entry(R.drawable.ic_download, R.string.extract_here) { b.extractHere(one.path) }
             }
         }
+        entry(R.drawable.ic_info, R.string.details) { ask(Ask.DETAILS) }
     }
 }
 
 @Composable
+private fun RowScope.Action(icon: Int, text: Int, enabled: Boolean = true, onClick: () -> Unit) = Column(
+    Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).clickable(enabled, role = Role.Button, onClick = onClick)
+        .alpha(if (enabled) 1f else 0.38f).padding(vertical = 10.dp),
+    Arrangement.spacedBy(4.dp), Alignment.CenterHorizontally,
+) {
+    Icon(painterResource(icon), null)
+    Text(stringResource(text), style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+}
+
+private fun favouriteText(b: Browser, path: String) = if (path in b.favourites) R.string.favourite_remove else R.string.favourite_add
+
+@Composable
 private fun ViewMenu(b: Browser) = Menu { close ->
+    if (b.items.isNotEmpty()) MenuEntry(R.drawable.ic_copy_check, R.string.select_all) { close(); b.selectAll() }
+    (b.place as? Place.Folder)?.path?.let { MenuEntry(R.drawable.ic_star, favouriteText(b, it)) { close(); b.toggleFavourite(it) } }
     if (b.grid) MenuEntry(R.drawable.ic_list, R.string.show_as_list) { close(); b.toggleGrid() }
     else MenuEntry(R.drawable.ic_layout_grid, R.string.show_as_grid) { close(); b.toggleGrid() }
     HorizontalDivider()
@@ -246,10 +280,14 @@ private fun ViewMenu(b: Browser) = Menu { close ->
 }
 
 @Composable
-private fun Menu(content: @Composable (close: () -> Unit) -> Unit) {
+private fun Menu(
+    modifier: Modifier = Modifier,
+    button: @Composable (open: () -> Unit) -> Unit = { Button(R.drawable.ic_ellipsis, R.string.more, it) },
+    content: @Composable (close: () -> Unit) -> Unit,
+) {
     var open by remember { mutableStateOf(false) }
-    Box {
-        Button(R.drawable.ic_ellipsis, R.string.more) { open = true }
+    Box(modifier) {
+        button { open = true }
         DropdownMenu(open, { open = false }) { content { open = false } }
     }
 }
@@ -298,14 +336,15 @@ private fun Crumbs(b: Browser) {
     }
 }
 
-/** The work that is going on, and what waits to be pasted. */
+/** The work that is going on, what waits to be pasted, and what can be done with the selection. */
 @Composable
-private fun Bottom(b: Browser) {
+private fun Bottom(b: Browser, ask: (Ask) -> Unit) {
     val running by Jobs.running.collectAsStateWithLifecycle()
     val clip = b.clip
-    if (running.isEmpty() && clip == null) return
+    val selecting = b.selection.isNotEmpty()
+    if (running.isEmpty() && clip == null && !selecting) return
     Surface(tonalElevation = 3.dp) {
-        Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)).fillMaxWidth().padding(start = 16.dp, end = 8.dp)) {
+        Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)).fillMaxWidth().padding(start = if (selecting) 8.dp else 16.dp, end = 8.dp)) {
             for (job in running) Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
@@ -322,6 +361,7 @@ private fun Bottom(b: Browser) {
                 TextButton(b::paste, enabled = b.place is Place.Folder) { Text(stringResource(R.string.paste_here)) }
                 Button(R.drawable.ic_x, R.string.cancel, b::dropClip)
             }
+            if (selecting) SelectionActions(b, ask)
         }
     }
 }
@@ -362,7 +402,24 @@ private fun Home(b: Browser) {
                     }
                 },
                 leadingContent = { Lead(if (v.removable) R.drawable.ic_usb else R.drawable.ic_hard_drive) },
+                trailingContent = { Button(R.drawable.ic_chart_pie, R.string.usage) { b.go(Place.Usage(v.path)) } },
                 modifier = Modifier.clickable { b.go(Place.Folder(v.path)) },
+            )
+        }
+        item { Kinds(b) }
+        for ((place, icon, text) in listOf(
+            Triple(Place.Recent, R.drawable.ic_clock, R.string.recent), Triple(Place.Largest, R.drawable.ic_chart_pie, R.string.largest),
+        )) item {
+            ListItem(headlineContent = { Text(stringResource(text)) }, leadingContent = { Lead(icon) }, modifier = Modifier.clickable { b.go(place) })
+        }
+        // (a folder on a card that is not in the phone just now comes back with it)
+        val favourites = b.favourites.filter { File(it).isDirectory }
+        if (favourites.isNotEmpty()) item { Heading(R.string.favourites) }
+        items(favourites, { "f$it" }) { path ->
+            ListItem(
+                headlineContent = { Text(path.substringAfterLast('/')) },
+                supportingContent = { Text(crumbs(Place.Folder(path), b.names).dropLast(1).joinToString(" / ") { it.name }, maxLines = 1, overflow = TextOverflow.StartEllipsis) },
+                leadingContent = { Lead(R.drawable.ic_star) }, modifier = Modifier.clickable { b.go(Place.Folder(path)) },
             )
         }
         item { Heading(R.string.places) }
@@ -381,6 +438,66 @@ private fun Home(b: Browser) {
     }
 }
 
+private fun nameOf(kind: FileKind) = when (kind) {
+    FileKind.IMAGE -> R.string.images
+    FileKind.VIDEO -> R.string.videos
+    FileKind.AUDIO -> R.string.audio
+    FileKind.ARCHIVE -> R.string.archives
+    FileKind.APP -> R.string.apps
+    // (the start screen has none for the others)
+    else -> R.string.documents
+}
+
+/** The files of the whole device by their kind. */
+@Composable
+private fun Kinds(b: Browser) {
+    val context = LocalContext.current
+    val kinds = listOf(FileKind.IMAGE, FileKind.VIDEO, FileKind.AUDIO, FileKind.DOCUMENT, FileKind.ARCHIVE, FileKind.APP)
+    Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (row in kinds.chunked(3)) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (kind in row) Surface({ b.go(Place.Kind(kind)) }, Modifier.weight(1f), shape = RoundedCornerShape(16.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Lead(iconOf(kind, false))
+                    Text(stringResource(nameOf(kind)), style = MaterialTheme.typography.labelLarge, maxLines = 1)
+                    val size = b.kinds[kind]?.let { Formatter.formatShortFileSize(context, it.bytes.toLong()) }
+                    Text(size ?: if (b.kinds.isEmpty()) "…" else "–", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+    }
+}
+
+/** A folder by what takes the space in it, each with its part of the whole. */
+@Composable
+private fun UsageList(b: Browser, place: Place.Usage, state: LazyListState) {
+    val context = LocalContext.current
+    val volume = b.volumes.find { it.path == place.path }
+    val here = b.items.sumOf { it.size.toLong() }
+    val whole = (volume?.let { it.total - it.free } ?: here).coerceAtLeast(1)
+    @Composable
+    fun row(name: String, size: Long, modifier: Modifier, key: String? = null, lead: @Composable () -> Unit) = ListItem(
+        headlineContent = { Text(name, maxLines = 1, overflow = TextOverflow.MiddleEllipsis) },
+        supportingContent = { LinearProgressIndicator({ (size.toFloat() / whole).coerceIn(0f, 1f) }, Modifier.fillMaxWidth().padding(top = 6.dp), drawStopIndicator = {}) },
+        leadingContent = lead,
+        trailingContent = {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text(Formatter.formatShortFileSize(context, size))
+                if (key != null) Mark(b, key)
+            }
+        },
+        colors = rowColors(key in b.selection), modifier = modifier,
+    )
+    LazyColumn(Modifier.fillMaxSize(), state) {
+        items(b.items, { it.path }) { item ->
+            row(item.name, item.size.toLong(), Modifier.pick(b, item.path) { b.open(item) }, item.path) {
+                Preview(item, true, 24.dp, Modifier.size(40.dp), item.path in b.selection)
+            }
+        }
+        // what no app can look into: the system, the apps and their own folders
+        if (volume != null && whole > here) item { row(stringResource(R.string.usage_rest), whole - here, Modifier) { Box(Modifier.size(40.dp), Alignment.Center) { Lead(R.drawable.ic_package) } } }
+    }
+}
+
 @Composable
 private fun Heading(text: Int) =
     Text(stringResource(text), Modifier.padding(16.dp, 16.dp, 16.dp, 8.dp), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
@@ -389,12 +506,12 @@ private fun Heading(text: Int) =
 private fun Lead(icon: Int) = Icon(painterResource(icon), null, tint = MaterialTheme.colorScheme.primary)
 
 @Composable
-private fun detail(item: FileItem, inSearch: Boolean): String {
+private fun detail(item: FileItem, gathered: Boolean): String {
     val context = LocalContext.current
     val parts = ArrayList<String>()
     if (!item.isDir) parts += Formatter.formatShortFileSize(context, item.size.toLong())
     if (item.modifiedMs > 0) parts += DateUtils.formatDateTime(context, item.modifiedMs, DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_YEAR or DateUtils.FORMAT_ABBREV_ALL)
-    if (inSearch) parts += item.path.substringBeforeLast('/').substringAfterLast('/')
+    if (gathered) parts += item.path.substringBeforeLast('/').substringAfterLast('/')
     return parts.joinToString("  ·  ")
 }
 
@@ -404,7 +521,26 @@ private fun Modifier.pick(b: Browser, key: String, onOpen: () -> Unit) = this
     .combinedClickable(onLongClick = { b.toggle(key) }) { if (b.selection.isEmpty()) onOpen() else b.toggle(key) }
 
 @Composable
-private fun background(selected: Boolean) = if (selected) MaterialTheme.colorScheme.surfaceContainerHighest else Color.Transparent
+private fun background(selected: Boolean) = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+
+@Composable
+private fun rowColors(selected: Boolean) = if (!selected) ListItemDefaults.colors(containerColor = Color.Transparent) else {
+    val on = MaterialTheme.colorScheme.onPrimaryContainer
+    ListItemDefaults.colors(containerColor = background(true), headlineColor = on, supportingColor = on, leadingIconColor = on, trailingIconColor = on)
+}
+
+/** The tick of a selected item, the empty circle of the others: the colour alone does not tell everyone. Only while selecting. */
+@Composable
+private fun Mark(b: Browser, key: String, modifier: Modifier = Modifier) {
+    if (b.selection.isEmpty()) return
+    val colors = MaterialTheme.colorScheme
+    val on = key in b.selection
+    Box(
+        modifier.size(24.dp).clip(CircleShape).background(if (on) colors.primary else colors.surface.copy(alpha = 0.7f))
+            .border(2.dp, if (on) colors.primary else colors.outline, CircleShape),
+        Alignment.Center,
+    ) { if (on) Icon(painterResource(R.drawable.ic_check), null, Modifier.size(16.dp), tint = colors.onPrimary) }
+}
 
 @Composable
 private fun Rows(b: Browser, state: LazyListState) {
@@ -413,9 +549,10 @@ private fun Rows(b: Browser, state: LazyListState) {
         items(b.items, { it.path }) { item ->
             ListItem(
                 headlineContent = { Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                supportingContent = { Text(detail(item, place is Place.Search), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                leadingContent = { Preview(item, place !is Place.InArchive, 24.dp, Modifier.size(40.dp)) },
-                colors = ListItemDefaults.colors(containerColor = background(item.path in b.selection)),
+                supportingContent = { Text(detail(item, place.isGathered), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                leadingContent = { Preview(item, place !is Place.InArchive, 24.dp, Modifier.size(40.dp), item.path in b.selection) },
+                trailingContent = if (b.selection.isEmpty()) null else ({ Mark(b, item.path) }),
+                colors = rowColors(item.path in b.selection),
                 modifier = Modifier.pick(b, item.path) { b.open(item) },
             )
         }
@@ -435,10 +572,14 @@ private fun Grid(b: Browser, state: LazyGridState) {
                     .pick(b, item.path) { b.open(item) }.padding(6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Preview(item, place !is Place.InArchive, 48.dp, Modifier.fillMaxWidth().aspectRatio(1f))
+                Box {
+                    Preview(item, place !is Place.InArchive, 48.dp, Modifier.fillMaxWidth().aspectRatio(1f), item.path in b.selection)
+                    Mark(b, item.path, Modifier.align(Alignment.TopEnd).padding(4.dp))
+                }
                 Text(
                     item.name, Modifier.padding(top = 4.dp), style = MaterialTheme.typography.bodySmall, minLines = 2, maxLines = 2,
                     overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center,
+                    color = if (item.path in b.selection) MaterialTheme.colorScheme.onPrimaryContainer else Color.Unspecified,
                 )
             }
         }
@@ -456,8 +597,9 @@ private fun TrashList(b: Browser) {
                     val deleted = if (t.item.deletedMs > 0) DateUtils.getRelativeTimeSpanString(t.item.deletedMs).toString() + "  ·  " else ""
                     Text(deleted + from, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 },
-                leadingContent = { Icon(painterResource(iconOf(t.item.name, t.item.isDir)), null) },
-                colors = ListItemDefaults.colors(containerColor = background(t.key in b.selection)),
+                leadingContent = { Icon(painterResource(iconOf(t.item.kind, t.item.isDir)), null) },
+                trailingContent = if (b.selection.isEmpty()) null else ({ Mark(b, t.key) }),
+                colors = rowColors(t.key in b.selection),
                 // there is nothing to open in the trash: a tap selects
                 modifier = Modifier.pick(b, t.key) { b.toggle(t.key) },
             )

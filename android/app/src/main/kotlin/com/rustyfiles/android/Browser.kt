@@ -15,9 +15,12 @@ import com.rustyfiles.core.ArchiveException
 import com.rustyfiles.core.ArchiveFormat
 import com.rustyfiles.core.Failure
 import com.rustyfiles.core.FileItem
+import com.rustyfiles.core.FileKind
 import com.rustyfiles.core.FsException
 import com.rustyfiles.core.JobOutcome
+import com.rustyfiles.core.KindTotal
 import com.rustyfiles.core.ListOptions
+import com.rustyfiles.core.Scan
 import com.rustyfiles.core.SearchJob
 import com.rustyfiles.core.SortColumn
 import com.rustyfiles.core.TrashItem
@@ -39,10 +42,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 
 /** What is on its way to another folder, until it is pasted. */
 sealed interface Clip {
@@ -55,6 +62,9 @@ sealed interface Clip {
 
 /** An item in the trash and the storage it is in the trash of. */
 data class Trashed(val root: String, val item: TrashItem)
+
+/** What the viewer shows: [items] to go through, starting at [start]. [onDisk]: not taken out of an archive. */
+class Viewing(val items: List<FileItem>, val start: Int, val onDisk: Boolean)
 
 /** A line at the bottom of the screen; [undo] is offered with it. */
 class Note(val text: String, val undo: (() -> Unit)? = null)
@@ -95,13 +105,28 @@ class Browser(app: Application) : AndroidViewModel(app) {
     var grid by mutableStateOf(settings.getBoolean("grid", false))
         private set
 
+    var viewing by mutableStateOf<Viewing?>(null)
+
+    /** Folders on the start screen, in the order they were added. */
+    var favourites by mutableStateOf(JSONArray(settings.getString("favourites", "[]")).let { a -> List(a.length()) { a.getString(it) } })
+        private set
+    var kinds by mutableStateOf(emptyMap<FileKind, KindTotal>())
+        private set
+
+    private val scan = MutableStateFlow<Scan?>(null)
+    private var scanJob: Job? = null
+    private var scannedAt = 0L
+
+    /** Something was changed since the scan: it may name files that are gone. */
+    private var scanIsOld = false
+
     private var loadingJob: Job? = null
 
     /** The archive that is open, so that going through its folders does not read it again. */
     private var archive: Triple<String, String?, Archive>? = null
 
     init {
-        viewModelScope.launch { Jobs.ended.drop(1).collect { refresh() } }
+        viewModelScope.launch { Jobs.ended.drop(1).collect { changed() } }
     }
 
     // ---- going around
@@ -126,9 +151,49 @@ class Browser(app: Application) : AndroidViewModel(app) {
 
     private fun show() {
         selection = emptySet()
+        if (place !is Place.InArchive) viewModelScope.launch { forgetOpened() }
         items = emptyList()
         trash = emptyList()
         refresh()
+    }
+
+    /** The app is on the screen again: other apps may have changed files meanwhile. */
+    fun resume() {
+        refresh()
+        if (System.currentTimeMillis() - scannedAt > 60_000) rescan()
+    }
+
+    /** Files were changed here. */
+    private fun changed() {
+        scanIsOld = true
+        refresh()
+        rescan()
+    }
+
+    private fun rescan() {
+        scanJob?.cancel()
+        scanJob = viewModelScope.launch {
+            // (many small changes one after the other are one scan)
+            if (scan.value != null) delay(500)
+            val roots = withContext(Dispatchers.IO) { Storage.volumes(context) }.map { it.path }
+            val new = Scan.start(roots)
+            try {
+                while (!new.isDone()) delay(100)
+            } catch (e: CancellationException) {
+                new.cancel()
+                throw e
+            }
+            kinds = withContext(Dispatchers.Default) { new.kinds() }.associateBy { it.kind }
+            scan.value = new
+            scannedAt = System.currentTimeMillis()
+            scanIsOld = false
+            if (place.isScanned) refresh()
+        }
+    }
+
+    private suspend fun gathered(kind: FileKind?, order: ListOptions, limit: UInt): List<FileItem> {
+        val scan = scan.filterNotNull().first()
+        return withContext(Dispatchers.IO) { scan.files(kind, order, limit).let { all -> if (scanIsOld) all.filter { File(it.path).exists() } else all } }
     }
 
     fun refresh() {
@@ -148,6 +213,13 @@ class Browser(app: Application) : AndroidViewModel(app) {
                     is Place.Folder -> items = withContext(Dispatchers.IO) { listFolder(here.path, options) }
                     is Place.InArchive -> items = withContext(Dispatchers.IO) { opened(here).folder(here.inner, options) }
                     is Place.Search -> search(here)
+                    Place.Recent -> items = gathered(null, ListOptions(SortColumn.MODIFIED, false, false), 300u)
+                    Place.Largest -> items = gathered(null, ListOptions(SortColumn.SIZE, false, false), 200u)
+                    is Place.Kind -> items = gathered(here.kind, options, 20_000u)
+                    is Place.Usage -> {
+                        val scan = scan.filterNotNull().first()
+                        items = withContext(Dispatchers.IO) { scan.usage(here.path) }
+                    }
                     Place.Trash -> trash = withContext(Dispatchers.IO) {
                         volumes.flatMap { v -> trashItems(v.path).map { Trashed(v.path, it) } }.sortedByDescending { it.item.deletedMs }
                     }
@@ -224,15 +296,45 @@ class Browser(app: Application) : AndroidViewModel(app) {
         when {
             here is Place.InArchive && item.isDir -> go(here.copy(inner = item.path))
             here is Place.InArchive -> openMember(here, item)
+            item.isDir && here is Place.Usage -> go(if (item.name == TRASH) Place.Trash else Place.Usage(item.path))
             item.isDir -> go(Place.Folder(item.path))
             isArchive(item.path) -> go(Place.InArchive(item.path, "", null))
-            !Storage.open(context, item.path) -> note = Note(context.getString(R.string.error_no_app))
+            else -> show(item, items, onDisk = true)
         }
     }
+
+    /** Shows the file in the app if it can, else opens it in another one. */
+    private fun show(item: FileItem, among: List<FileItem>, onDisk: Boolean) {
+        val with = when (item.kind) {
+            FileKind.IMAGE, FileKind.VIDEO -> among.filter { !it.isDir && (it.kind == FileKind.IMAGE || it.kind == FileKind.VIDEO) }
+            FileKind.AUDIO -> among.filter { !it.isDir && it.kind == FileKind.AUDIO }
+            else -> if (isText(item)) listOf(item) else return told(Storage.open(context, item.path))
+        }
+        viewing = Viewing(with, with.indexOfFirst { it.path == item.path }.coerceAtLeast(0), onDisk)
+    }
+
+    private fun told(opened: Boolean) {
+        if (!opened) note = Note(context.getString(R.string.error_no_app))
+    }
+
+    fun openWith(path: String) = told(Storage.openWith(context, path))
+
+    fun showInFolder(item: FileItem) = go(Place.Folder(item.path.substringBeforeLast('/')))
+
+    fun toggleFavourite(path: String) = keep(if (path in favourites) favourites - path else favourites + path)
+
+    private fun keep(new: List<String>) {
+        favourites = new
+        settings.edit { putString("favourites", JSONArray(new).toString()) }
+    }
+
+    /** What was taken out of an archive to be looked at does not stay on the disk: the archive may be locked for a reason. */
+    private suspend fun forgetOpened() = withContext(Dispatchers.IO) { File(context.cacheDir, App.OPENED).deleteRecursively() }
 
     /** Another app can only open a file: the member is written into the cache first. */
     private fun openMember(at: Place.InArchive, item: FileItem) {
         viewModelScope.launch {
+            forgetOpened()
             val dir = File(context.cacheDir, "${App.OPENED}/${UUID.randomUUID()}")
             // the limit the desktop app has for what it unpacks by itself
             val job = startExtract(at.file, at.password, listOf(item.path), dir.path, (1uL shl 30))
@@ -246,9 +348,10 @@ class Browser(app: Application) : AndroidViewModel(app) {
             when (val outcome = job.outcome()) {
                 is JobOutcome.Finished -> when {
                     outcome.failures.isNotEmpty() -> Jobs.failures.update { it + outcome.failures }
-                    // the names inside were made safe for the disk: the one file that was written is the one asked for
-                    else -> dir.walk().firstOrNull { it.isFile }?.let {
-                        if (!Storage.open(context, it.path)) note = Note(context.getString(R.string.error_no_app))
+                    // (only this one: an archive can have others written beside it, whose names differ in case alone)
+                    else -> File(dir, item.path).let {
+                        val written = item.copy(path = it.path)
+                        if (it.isFile) show(written, listOf(written), onDisk = false) else note = Note(context.getString(R.string.cannot_show))
                     }
                 }
                 is JobOutcome.PasswordNeeded -> Jobs.locked.value = Locked(File(at.file).name, wrong = at.password != null) { password ->
@@ -266,8 +369,12 @@ class Browser(app: Application) : AndroidViewModel(app) {
         selection = if (key in selection) selection - key else selection + key
     }
 
+    private val keys get() = if (place == Place.Trash) trash.map { it.key } else items.map { it.path }
+
+    val allSelected get() = selection.size == keys.size
+
     fun selectAll() {
-        selection = (if (place == Place.Trash) trash.map { it.key } else items.map { it.path }).toSet()
+        selection = keys.toSet()
     }
 
     fun clearSelection() {
@@ -294,7 +401,7 @@ class Browser(app: Application) : AndroidViewModel(app) {
                 if (c.move) Jobs.start(context, R.string.job_move) { startMove(c.paths, dest) }
                 else Jobs.start(context, R.string.job_copy) { startCopy(c.paths, dest) }
             is Clip.Members ->
-                Jobs.start(context, R.string.job_extract, File(c.archive).name, c.password) { startExtract(c.archive, it, c.paths, dest, null) }
+                Jobs.start(context, R.string.job_extract, File(c.archive).name, c.password) { startExtract(c.archive, it, c.paths, dest, Storage.roomIn(dest)) }
         }
         clip = null
     }
@@ -302,7 +409,8 @@ class Browser(app: Application) : AndroidViewModel(app) {
     fun extractHere(file: String) {
         selection = emptySet()
         Jobs.start(context, R.string.job_extract, File(file).name, null) {
-            startExtract(file, it, emptyList(), file.substringBeforeLast('/'), null)
+            val dest = file.substringBeforeLast('/')
+            startExtract(file, it, emptyList(), dest, Storage.roomIn(dest))
         }
     }
 
@@ -314,33 +422,45 @@ class Browser(app: Application) : AndroidViewModel(app) {
     }
 
     fun share() {
-        val files = selectedItems.filter { !it.isDir }.map { it.path }
-        if (files.isNotEmpty() && !Storage.share(context, files)) note = Note(context.getString(R.string.error_no_app))
+        share(selectedItems.filter { !it.isDir }.map { it.path })
         selection = emptySet()
+    }
+
+    fun share(files: List<String>) {
+        if (files.isNotEmpty()) told(Storage.share(context, files))
     }
 
     /** Null when it is done, or what to tell the user in the dialog, which stays open. */
     suspend fun makeFolder(name: String): String? = attempt { createFolder((place as Place.Folder).path, name) }
 
     suspend fun giveName(item: FileItem, name: String): String? =
-        attempt { listOf(item.path, rename(item.path, name)).also { scan(it) } }.also { if (it == null) selection = emptySet() }
+        attempt {
+            val new = rename(item.path, name)
+            tellSystem(listOf(item.path, new))
+            keep(favourites.map { if (it == item.path || it.startsWith(item.path + "/")) new + it.removePrefix(item.path) else it })
+        }.also { if (it == null) selection = emptySet() }
 
     private suspend fun attempt(work: () -> Unit): String? =
         try {
             withContext(Dispatchers.IO) { work() }
-            refresh()
+            changed()
             null
         } catch (e: FsException) {
             textOf(e)
         }
 
-    private fun scan(paths: List<String>) = MediaScannerConnection.scanFile(context, paths.toTypedArray(), null, null)
+    /** For the gallery and the like, which look into a list of the system's and not at the disk. */
+    private fun tellSystem(paths: List<String>) = MediaScannerConnection.scanFile(context, paths.toTypedArray(), null, null)
 
     // ---- the trash
 
     fun delete() {
         val paths = selection.toList()
         selection = emptySet()
+        delete(paths)
+    }
+
+    fun delete(paths: List<String>) {
         viewModelScope.launch {
             // search results can lie on any storage
             val byRoot = paths.groupBy { p -> volumes.map { it.path }.filter { p.startsWith("$it/") }.maxByOrNull { it.length } }
@@ -356,12 +476,12 @@ class Browser(app: Application) : AndroidViewModel(app) {
                         failed += items.map { Failure(it, context.getString(R.string.error_storage)) }
                     }
                 }
-                scan(paths)
+                tellSystem(paths)
             }
             Jobs.failures.update { it + failed }
             val count = done.sumOf { it.second.size }
             if (count > 0) note = Note(context.resources.getQuantityString(R.plurals.trashed, count, count)) { restore(done) }
-            refresh()
+            changed()
         }
     }
 
@@ -375,10 +495,10 @@ class Browser(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val results = withContext(Dispatchers.IO) { ids.map { (root, list) -> trashRestore(root, list) } }
             val done = results.flatMap { it.done }
-            scan(done)
+            tellSystem(done)
             Jobs.failures.update { it + results.flatMap { r -> r.failures } }
             if (done.isNotEmpty()) note = Note(context.resources.getQuantityString(R.plurals.restored, done.size, done.size))
-            refresh()
+            changed()
         }
     }
 
@@ -399,6 +519,11 @@ class Browser(app: Application) : AndroidViewModel(app) {
         else -> e.message ?: e.toString()
     }
 }
+
+/** The trash's folder at the top of a storage (rf-mobile's trash.rs). */
+private const val TRASH = ".rustyfiles-trash"
+
+private fun isText(item: FileItem) = item.kind == FileKind.CODE || item.ext in setOf("txt", "md", "log", "csv")
 
 /** Two storages can have used the same id. */
 val Trashed.key get() = "$root|${item.id}"

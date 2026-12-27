@@ -41,6 +41,7 @@ pub fn rename(path: String, new_name: String) -> Result<String, FsError> {
     let from = PathBuf::from(path);
     let to = from.with_file_name(valid_name(&new_name)?);
     let old = fs::symlink_metadata(&from).map_err(|e| FsError::from_io(&from, e))?;
+    let _naming = NAMING.lock();
     // Shared storage does not tell upper and lower case apart: "a.txt" is there already when "A.txt" is to become it, but
     // it is the same file. Anything else there would be replaced by the rename without a word.
     if fs::symlink_metadata(&to).is_ok_and(|m| !same(&m, &old)) {
@@ -71,6 +72,9 @@ pub(crate) fn is_there(path: &Path) -> bool {
     // (not `exists`: that is false for a broken link, which a rename would replace)
     fs::symlink_metadata(path).is_ok()
 }
+
+/// Held from picking a free name until something has it: a rename replaces what is there, and two jobs may run at once.
+pub(crate) static NAMING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// `dir/name`, or `dir/name (2)`... when that is taken.
 pub(crate) fn free_path(dir: &Path, name: &str) -> PathBuf {
@@ -129,8 +133,11 @@ fn transfer_one(source: &Path, dest: &Path, moving: bool, state: &State, failure
         if here.zip(fs::metadata(dest).ok()).is_some_and(|(a, b)| same(&a, &b)) {
             return Ok(None);
         }
+        let naming = NAMING.lock();
         let target = free_path(dest, name);
-        match fs::rename(source, &target) {
+        let moved = fs::rename(source, &target);
+        drop(naming);
+        match moved {
             Ok(()) => return Ok(Some(target)),
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
             Err(e) => return Err(stop(source)(e)),

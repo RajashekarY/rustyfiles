@@ -17,14 +17,20 @@ uniffi::setup_scaffolding!();
 
 mod archive;
 mod job;
+mod kind;
 mod ops;
+mod scan;
 mod search;
+mod text;
 mod trash;
 
 pub use archive::{Archive, ArchiveError, ArchiveFormat, is_archive, start_compress, start_extract};
 pub use job::{Failure, Job, JobOutcome, JobProgress};
+pub use kind::FileKind;
 pub use ops::{create_folder, rename, start_copy, start_move};
+pub use scan::{Contents, KindTotal, Scan, measure};
 pub use search::SearchJob;
+pub use text::TextDoc;
 pub use trash::{TrashItem, TrashResult, start_trash_delete, trash_items, trash_put, trash_restore};
 
 // (the texts are fields called `detail`: Kotlin's exceptions have a `message` of their own already)
@@ -75,7 +81,7 @@ pub struct ListOptions {
 }
 
 impl ListOptions {
-    fn spec(self) -> SortSpec {
+    pub(crate) fn spec(self) -> SortSpec {
         SortSpec {
             key: match self.column {
                 SortColumn::Name => SortKey::Name,
@@ -99,7 +105,9 @@ pub struct FileItem {
     /// Lower-case extension without the dot ("" for none and for folders).
     pub ext: String,
     pub is_dir: bool,
-    /// Bytes; 0 for folders.
+    /// By the extension; says nothing for a folder.
+    pub kind: FileKind,
+    /// Bytes; 0 for folders (but see `Scan::usage`).
     pub size: u64,
     /// Unix time in milliseconds, 0 = unknown.
     pub modified_ms: i64,
@@ -107,7 +115,15 @@ pub struct FileItem {
 
 impl FileItem {
     pub(crate) fn new(e: &Entry, path: String) -> Self {
-        FileItem { name: e.name.to_string(), path, ext: e.ext.to_string(), is_dir: e.is_dir(), size: e.size, modified_ms: e.modified_ms }
+        FileItem {
+            name: e.name.to_string(),
+            path,
+            ext: e.ext.to_string(),
+            is_dir: e.is_dir(),
+            kind: kind::of(&e.ext),
+            size: e.size,
+            modified_ms: e.modified_ms,
+        }
     }
 }
 
@@ -128,6 +144,21 @@ pub fn list_folder(path: String, options: ListOptions) -> Result<Vec<FileItem>, 
     // shared storage answers each stat through a process of its own (FUSE): side by side a big folder comes up much sooner
     let entries = found.par_iter().filter_map(|p| entry(p)).collect();
     Ok(arrange(entries, options, |e| dir.join(&*e.name).display().to_string()))
+}
+
+/// The stack of the threads that go down into folders. A path can name some two thousand folders inside one another, and
+/// running out of stack ends the whole app, not just the thread.
+pub(crate) const DEEP: usize = 16 << 20;
+
+/// The deepest folder the walks that only look (scan, search, details) go into. Nobody makes such folders by hand.
+pub(crate) const MAX_DEPTH: usize = 500;
+
+/// The threads those walks run on.
+pub(crate) fn walkers() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::LazyLock<rayon::ThreadPool> = std::sync::LazyLock::new(|| {
+        rayon::ThreadPoolBuilder::new().stack_size(DEEP).thread_name(|i| format!("rf-walk-{i}")).build().expect("threads")
+    });
+    &POOL
 }
 
 /// The entry at `path`; `None` when it is gone meanwhile or its name is not text.

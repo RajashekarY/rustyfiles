@@ -60,7 +60,7 @@ impl Archive {
         let members = rf_archive::list_with(Path::new(&path), &options).map_err(|e| {
             if e.is::<rf_archive::PasswordError>() { ArchiveError::PasswordNeeded } else { ArchiveError::Failed { detail: format!("{e:#}") } }
         })?;
-        Ok(Arc::new(Archive { tree: tree(&members) }))
+        Ok(Arc::new(Archive { tree: tree(&members)? }))
     }
 
     /// What is in the folder `inner` ("" for the top, "a/b") of the archive.
@@ -70,11 +70,20 @@ impl Archive {
     }
 }
 
-fn tree(members: &[rf_archive::ArchiveEntry]) -> BTreeMap<String, Vec<Entry>> {
+/// The most folders inside one another in an archive that is shown, and the most text their paths may take together. A small
+/// crafted archive can name folders whose paths, all written out, fill the memory of the phone.
+const MAX_DEPTH: usize = 128;
+const MAX_PATHS: usize = 32 << 20;
+
+fn tree(members: &[rf_archive::ArchiveEntry]) -> Result<BTreeMap<String, Vec<Entry>>, ArchiveError> {
+    let mut written = 0;
     let mut tree: BTreeMap<String, BTreeMap<String, Entry>> = BTreeMap::from([Default::default()]);
     for m in members {
         let path = m.path.replace('\\', "/");
         let parts: Vec<&str> = path.split('/').filter(|p| !matches!(*p, "" | "." | "..")).collect();
+        if parts.len() > MAX_DEPTH {
+            return Err(ArchiveError::Failed { detail: "too many folders inside one another".into() });
+        }
         for (depth, name) in parts.iter().enumerate() {
             let last = depth + 1 == parts.len();
             let children = tree.entry(parts[..depth].join("/")).or_default();
@@ -88,11 +97,18 @@ fn tree(members: &[rf_archive::ArchiveEntry]) -> BTreeMap<String, Vec<Entry>> {
                 if last {
                     dir.modified_ms = m.modified_ms;
                 }
-                tree.entry(parts[..=depth].join("/")).or_default();
+                let path = parts[..=depth].join("/");
+                if let std::collections::btree_map::Entry::Vacant(new) = tree.entry(path) {
+                    written += new.key().len();
+                    new.insert(Default::default());
+                }
+                if written > MAX_PATHS {
+                    return Err(ArchiveError::Failed { detail: "too many folders".into() });
+                }
             }
         }
     }
-    tree.into_iter().map(|(k, v)| (k, v.into_values().collect())).collect()
+    Ok(tree.into_iter().map(|(k, v)| (k, v.into_values().collect())).collect())
 }
 
 /// Writes members of `archive` into the folder `dest`. `inner` empty: everything, into a new folder named after the archive
@@ -191,6 +207,16 @@ mod tests {
             assert_eq!(fs::read_to_string(out.path().join("docs/sub/b.txt")).unwrap(), "bbb");
             assert!(!out.path().join("a.txt").exists());
         }
+    }
+
+    #[test]
+    fn a_crafted_archive_does_not_fill_the_memory() {
+        let member = |path: String| rf_archive::ArchiveEntry { path, size: 0, packed: 0, is_dir: true, modified_ms: 0, encrypted: false, is_link: false };
+        assert!(tree(&[member("a/".repeat(32_000))]).is_err());
+        let long = "x".repeat(400);
+        let many: Vec<_> = (0..3_000).map(|i| member(format!("{i}/{}", [&*long; 100].join("/")))).collect();
+        assert!(tree(&many).is_err());
+        assert!(tree(&[member("a/".repeat(100))]).is_ok());
     }
 
     #[test]
