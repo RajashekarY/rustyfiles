@@ -11,6 +11,11 @@ Both stand outside the Windows workspace, as the macOS app does.
 What it finds on the start screen (kinds, recent and largest files, what takes the space) comes from one walk through the
 storages in `crates/rf-mobile/src/scan.rs`; pictures, video, music and text are shown in the app (`Viewer.kt`).
 
+**Ferry** (`FerryHost.kt`, `FerryScreen.kt`) sends files to rustyfiles on other devices in the same network and takes theirs, by
+the desktop's own code (`crates/rf-nearby`) through the Mac app's bridge (`crates/rf-mac/src/ferry.rs`, taken in by path). It is off until
+it is turned on, and runs while the app is on the screen or something is on its way. Files are packed on their way where that makes them
+smaller: [docs/ferry-compression.md](../docs/ferry-compression.md).
+
 ## Building
 
 It needs JDK 17, the Android SDK (platform 36, NDK 28.2.13676358), Python 3 and Rust with the phones' targets:
@@ -27,8 +32,8 @@ Lucide set: `python3 android/tools/icons.py <name>...`.
 
 ## Good to know
 
-- It asks for `MANAGE_EXTERNAL_STORAGE`, which Google Play reviews separately. It has no
-  permission for the internet (the player, Media3, only asks whether the phone is online).
+- It asks for `MANAGE_EXTERNAL_STORAGE`, which Google Play reviews separately. It has the
+  permission for the internet for Ferry alone, which Android asks for also within one's own network.
 - Nothing is overwritten: a name that is taken becomes "name (2)".
 - Deleted items go to `.rustyfiles-trash` at the top of their storage. Removing the app leaves that folder behind.
 - `Android/data` and `Android/obb` are closed to every app by the system.

@@ -123,6 +123,7 @@ fun BrowserScreen(b: Browser, onLeave: () -> Unit) {
             when {
                 b.error != null -> Message(b.error!!) { TextButton(b::refresh) { Text(stringResource(R.string.retry)) } }
                 place == Place.Home -> Home(b)
+                place == Place.Ferry -> FerryScreen(b)
                 place == Place.Trash -> if (b.trash.isEmpty() && !b.loading) Message(stringResource(R.string.empty_trash_text)) else TrashList(b)
                 b.items.isEmpty() -> if (!b.loading && (place !is Place.Search || place.query.isNotBlank())) {
                     Message(stringResource(if (place is Place.Search) R.string.no_hits else R.string.empty_folder))
@@ -150,6 +151,12 @@ fun BrowserScreen(b: Browser, onLeave: () -> Unit) {
         Ask.DETAILS -> b.selectedItems.takeIf { it.isNotEmpty() }?.let { DetailsDialog(it, close) }
         Ask.DELETE_FOREVER -> DeleteDialog(b.selection.size.takeIf { it > 0 } ?: b.trash.size, close, b::deleteForever)
         null -> {}
+    }
+    FerryDialogs()
+    val news by FerryHost.news.collectAsStateWithLifecycle()
+    LaunchedEffect(news) {
+        b.note = Note(news ?: return@LaunchedEffect)
+        FerryHost.news.value = null
     }
     val locked by Jobs.locked.collectAsStateWithLifecycle()
     locked?.let { PasswordDialog(it) { Jobs.locked.value = null } }
@@ -181,6 +188,7 @@ private fun Bar(b: Browser, ask: (Ask) -> Unit) {
                 is Place.Search -> SearchField(place, b)
                 Place.Home -> Text(stringResource(R.string.app_name))
                 Place.Trash -> Text(stringResource(R.string.trash))
+                Place.Ferry -> Text(stringResource(R.string.ferry))
                 Place.Recent -> Text(stringResource(R.string.recent))
                 Place.Largest -> Text(stringResource(R.string.largest))
                 is Place.Kind -> Text(stringResource(nameOf(place.kind)))
@@ -203,6 +211,7 @@ private fun Bar(b: Browser, ask: (Ask) -> Unit) {
                 Place.Home -> Button(R.drawable.ic_search, R.string.search) { b.go(Place.Search(Environment.getExternalStorageDirectory().path, "")) }
                 Place.Trash -> if (b.trash.isNotEmpty()) TextButton({ ask(Ask.DELETE_FOREVER) }) { Text(stringResource(R.string.empty_trash)) }
                 is Place.Kind -> ViewMenu(b)
+                Place.Ferry -> Button(R.drawable.ic_refresh_cw, R.string.refresh, FerryHost::refresh)
                 Place.Recent, Place.Largest -> if (b.items.isNotEmpty()) TextButton(b::selectAll) { Text(stringResource(R.string.select_all)) }
                 is Place.Search, is Place.Usage -> {}
             }
@@ -231,6 +240,7 @@ private fun SelectionActions(b: Browser, ask: (Ask) -> Unit) = Row(Modifier.fill
     Menu(Modifier.weight(1f), { open -> Row { Action(R.drawable.ic_ellipsis, R.string.more, onClick = open) } }) { close ->
         @Composable
         fun entry(icon: Int, text: Int, onClick: () -> Unit) = MenuEntry(icon, text) { close(); onClick() }
+        entry(R.drawable.ic_send, R.string.ferry_send_with, b::sendWithFerry)
         val one = items.singleOrNull()
         if (one != null && !one.isDir) entry(R.drawable.ic_external_link, R.string.open_with) { b.openWith(one.path); b.clearSelection() }
         if (one != null && place.isGathered) entry(R.drawable.ic_folder, R.string.show_in_folder) { b.showInFolder(one) }
@@ -280,7 +290,7 @@ private fun ViewMenu(b: Browser) = Menu { close ->
 }
 
 @Composable
-private fun Menu(
+fun Menu(
     modifier: Modifier = Modifier,
     button: @Composable (open: () -> Unit) -> Unit = { Button(R.drawable.ic_ellipsis, R.string.more, it) },
     content: @Composable (close: () -> Unit) -> Unit,
@@ -293,7 +303,7 @@ private fun Menu(
 }
 
 @Composable
-private fun MenuEntry(icon: Int, text: Int, onClick: () -> Unit) =
+fun MenuEntry(icon: Int, text: Int, onClick: () -> Unit) =
     DropdownMenuItem({ Text(stringResource(text)) }, onClick, leadingIcon = { Icon(painterResource(icon), null, Modifier.size(20.dp)) })
 
 @Composable
@@ -409,6 +419,7 @@ private fun Home(b: Browser) {
         item { Kinds(b) }
         for ((place, icon, text) in listOf(
             Triple(Place.Recent, R.drawable.ic_clock, R.string.recent), Triple(Place.Largest, R.drawable.ic_chart_pie, R.string.largest),
+            Triple(Place.Ferry, R.drawable.ic_send, R.string.ferry),
         )) item {
             ListItem(headlineContent = { Text(stringResource(text)) }, leadingContent = { Lead(icon) }, modifier = Modifier.clickable { b.go(place) })
         }
@@ -499,11 +510,11 @@ private fun UsageList(b: Browser, place: Place.Usage, state: LazyListState) {
 }
 
 @Composable
-private fun Heading(text: Int) =
+fun Heading(text: Int) =
     Text(stringResource(text), Modifier.padding(16.dp, 16.dp, 16.dp, 8.dp), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
 
 @Composable
-private fun Lead(icon: Int) = Icon(painterResource(icon), null, tint = MaterialTheme.colorScheme.primary)
+fun Lead(icon: Int) = Icon(painterResource(icon), null, tint = MaterialTheme.colorScheme.primary)
 
 @Composable
 private fun detail(item: FileItem, gathered: Boolean): String {

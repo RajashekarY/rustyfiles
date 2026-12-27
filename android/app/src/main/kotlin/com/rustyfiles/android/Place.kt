@@ -15,6 +15,9 @@ sealed interface Place {
 
     data object Trash : Place
 
+    /** The devices nearby. */
+    data object Ferry : Place
+
     data object Recent : Place
 
     data object Largest : Place
@@ -42,7 +45,7 @@ fun crumbs(place: Place, volumes: List<Pair<String, String>>): List<Crumb> = whe
     is Place.InArchive -> crumbs(Place.Folder(place.file.substringBeforeLast('/')), volumes) +
         below(place.inner, Crumb(place.file.last(), place.copy(inner = ""))) { place.copy(inner = it) }
     is Place.Search -> crumbs(Place.Folder(place.root), volumes)
-    Place.Home, Place.Trash, Place.Recent, Place.Largest, is Place.Kind -> emptyList()
+    Place.Home, Place.Trash, Place.Ferry, Place.Recent, Place.Largest, is Place.Kind -> emptyList()
 }
 
 private fun folders(at: String, volumes: List<Pair<String, String>>, place: (String) -> Place): List<Crumb> {

@@ -52,18 +52,29 @@ class MainActivity : ComponentActivity() {
                         BrowserScreen(browser) { finish() }
                         browser.viewing?.let { Viewer(browser, it) }
                     } else {
-                        AccessScreen { access = Storage.hasAccess(this) }
+                        AccessScreen {
+                            access = Storage.hasAccess(this)
+                            if (access) FerryHost.shown()
+                        }
                     }
                 }
             }
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        FerryHost.hidden()
+    }
+
     /** The user comes back from the settings, or from another app that changed files. */
     override fun onResume() {
         super.onResume()
         access = Storage.hasAccess(this)
-        if (access) browser.resume()
+        if (access) {
+            browser.resume()
+            FerryHost.shown()
+        }
     }
 }
 

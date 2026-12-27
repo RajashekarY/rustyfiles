@@ -155,6 +155,7 @@ fn a_declined_offer_sends_nothing() {
     b.nearby.reject(offer.id);
     let Ev::Finished(_, r) = next(&a.events) else { panic!() };
     assert!(!r.ok && !r.cancelled, "{r:?}");
+    assert_eq!(r.error.as_deref(), Some("declined"));
     assert!(std::fs::read_dir(b.inbox.path()).unwrap().next().is_none());
 }
 
@@ -359,4 +360,31 @@ fn pairing_started_on_both_devices_at_once_asks_once_and_pairs() {
     assert!(b.events.recv_timeout(Duration::from_millis(800)).is_err(), "B heard more");
     assert_eq!(a.nearby.trusted().len(), 1);
     assert_eq!(b.nearby.trusted().len(), 1);
+}
+
+/// Text packs well, the rest of `sample` is there for what does not: both must arrive whole, whichever side knows about packing (one
+/// with it off stands for a version from before it).
+#[test]
+fn packed_files_arrive_whole_and_older_versions_get_them_plain() {
+    for (sender, receiver) in [(true, true), (true, false), (false, true)] {
+        let (a, b) = (device("A", false), device("B", false));
+        a.nearby.set_packing(sender);
+        b.nearby.set_packing(receiver);
+        b.nearby.set_visibility(Visibility::Everyone);
+        let src = tempfile::tempdir().unwrap();
+        let top = sample(src.path());
+        std::fs::write(top.join("log.txt"), "a line of a log that repeats itself\n".repeat(300_000)).unwrap();
+        // the start of the log is there from an attempt that broke off, up to the middle of a block
+        let part = b.inbox.path().join("project.ferrying");
+        std::fs::create_dir_all(&part).unwrap();
+        std::fs::write(part.join("log.txt"), &std::fs::read(top.join("log.txt")).unwrap()[..5_000_001]).unwrap();
+        a.nearby.send_to_address(addr(&b), vec![top.to_string_lossy().into()]).unwrap();
+        let Ev::Offer(o) = next(&b.events) else { panic!("no offer") };
+        b.nearby.accept(o.id, b.inbox.path().to_string_lossy().into());
+        for side in [&a, &b] {
+            let Ev::Finished(_, r) = next(&side.events) else { panic!("no end") };
+            assert!(r.ok, "{sender} {receiver}: {r:?}");
+        }
+        same_tree(&top, &b.inbox.path().join("project"));
+    }
 }

@@ -39,6 +39,11 @@ class Locked(val name: String, val wrong: Boolean, val retry: (String) -> Unit)
 object Jobs {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var lastId = 0
+    private lateinit var app: Context
+
+    fun init(context: Context) {
+        app = context.applicationContext
+    }
 
     private val _running = MutableStateFlow<List<Running>>(emptyList())
     val running: StateFlow<List<Running>> = _running
@@ -50,18 +55,37 @@ object Jobs {
     /** Counts up when a job has ended: what is on the screen may have changed on the disk. */
     val ended = MutableStateFlow(0)
 
+    /** Shows work that goes on elsewhere (Ferry's), until [end] with the id it returns. */
+    fun begin(@StringRes title: Int, current: String, total: ULong, cancel: () -> Unit) =
+        begin(title, JobProgress(0uL, total, current), cancel)
+
+    private fun begin(title: Int, progress: JobProgress, cancel: () -> Unit): Int {
+        val id = synchronized(this) { ++lastId }
+        _running.update { it + Running(id, title, progress, cancel) }
+        // Not possible when the app has just gone to the background: the job runs all the same, only without a promise
+        // from Android to leave the process alone.
+        runCatching { app.startForegroundService(Intent(app, JobService::class.java)) }
+        return id
+    }
+
+    fun progress(id: Int, done: ULong, total: ULong) =
+        _running.update { all -> all.map { if (it.id == id) it.copy(progress = it.progress.copy(doneBytes = done, totalBytes = total)) else it } }
+
+    /** [made]: new files, for the gallery and the like, which look into a list of the system's and not at the disk. */
+    fun end(id: Int, made: List<String>) {
+        if (made.isNotEmpty()) MediaScannerConnection.scanFile(app, made.toTypedArray(), null, null)
+        _running.update { all -> all.filter { it.id != id } }
+        ended.update { it + 1 }
+    }
+
     fun start(context: Context, @StringRes title: Int, job: () -> CoreJob) = start(context, title, null, null) { job() }
 
     /** Work on the archive [name]: [job] is started again with the password the user gives when it needs one. */
     fun start(context: Context, @StringRes title: Int, name: String?, password: String?, job: (String?) -> CoreJob) {
-        val app = context.applicationContext
-        val id = synchronized(this) { ++lastId }
         val work = job(password)
-        _running.update { it + Running(id, title, work.progress(), work::cancel) }
-        // Not possible when the app has just gone to the background: the job runs all the same, only without a promise
-        // from Android to leave the process alone.
-        runCatching { app.startForegroundService(Intent(app, JobService::class.java)) }
+        val id = begin(title, work.progress(), work::cancel)
         scope.launch {
+            var made = emptyList<String>()
             var outcome = work.outcome()
             while (outcome == null) {
                 delay(150)
@@ -72,15 +96,13 @@ object Jobs {
             when (outcome) {
                 is JobOutcome.Finished -> {
                     failures.update { it + outcome.failures }
-                    // for the gallery and the like, which look into a list of the system's and not at the disk
-                    if (outcome.made.isNotEmpty()) MediaScannerConnection.scanFile(app, outcome.made.toTypedArray(), null, null)
+                    made = outcome.made
                 }
                 is JobOutcome.PasswordNeeded ->
-                    locked.value = Locked(name.orEmpty(), wrong = password != null) { start(app, title, name, it, job) }
+                    locked.value = Locked(name.orEmpty(), wrong = password != null) { start(context, title, name, it, job) }
                 is JobOutcome.Cancelled -> {}
             }
-            _running.update { all -> all.filter { it.id != id } }
-            ended.update { it + 1 }
+            end(id, made)
         }
     }
 }

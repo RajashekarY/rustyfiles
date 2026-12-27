@@ -12,6 +12,7 @@
 
 mod discovery;
 mod identity;
+mod pack;
 mod proto;
 mod tls;
 mod transfer;
@@ -20,7 +21,7 @@ mod trust;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Incoming connections that may wait for their hello at the same time (see the accept loop).
@@ -219,6 +220,7 @@ impl Nearby {
             conns: Mutex::new(HashMap::new()),
             cancelled: Mutex::new(HashSet::new()),
             next: AtomicU64::new(1),
+            packing: AtomicBool::new(true),
             discovery: Mutex::new(None),
             cfg: config,
             me,
@@ -371,6 +373,12 @@ impl Nearby {
 
     pub fn reject(&self, offer_id: u64) {
         self.inner.decide(offer_id, None);
+    }
+
+    /// Whether files are packed on their way, both sent and received (they are, unless this says no). For measuring, and for tests:
+    /// a device with it off is to the others one from before packing.
+    pub fn set_packing(&self, on: bool) {
+        self.inner.packing.store(on, Ordering::Relaxed);
     }
 
     /// Starts pairing with a device seen on the network: both devices then show the same code ([`NearbyListener::pairing_code`]).
@@ -538,6 +546,8 @@ pub(crate) struct Inner {
     conns: Mutex<HashMap<u64, quinn::Connection>>,
     cancelled: Mutex<HashSet<u64>>,
     next: AtomicU64,
+    /// Files are packed on their way ([`Nearby::set_packing`]).
+    packing: AtomicBool,
     discovery: Mutex<Option<discovery::Discovery>>,
 }
 

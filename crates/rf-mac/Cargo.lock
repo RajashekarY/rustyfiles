@@ -1904,6 +1904,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "unicode-normalization",
+ "zstd",
 ]
 
 [[package]]

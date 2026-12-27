@@ -14,6 +14,7 @@ import com.rustyfiles.core.Archive
 import com.rustyfiles.core.ArchiveException
 import com.rustyfiles.core.ArchiveFormat
 import com.rustyfiles.core.Failure
+import com.rustyfiles.core.FerryPeer
 import com.rustyfiles.core.FileItem
 import com.rustyfiles.core.FileKind
 import com.rustyfiles.core.FsException
@@ -151,6 +152,7 @@ class Browser(app: Application) : AndroidViewModel(app) {
 
     private fun show() {
         selection = emptySet()
+        outgoing = emptyList()
         if (place !is Place.InArchive) viewModelScope.launch { forgetOpened() }
         items = emptyList()
         trash = emptyList()
@@ -209,7 +211,7 @@ class Browser(app: Application) : AndroidViewModel(app) {
             try {
                 volumes = withContext(Dispatchers.IO) { Storage.volumes(context) }
                 when (here) {
-                    Place.Home -> {}
+                    Place.Home, Place.Ferry -> {}
                     is Place.Folder -> items = withContext(Dispatchers.IO) { listFolder(here.path, options) }
                     is Place.InArchive -> items = withContext(Dispatchers.IO) { opened(here).folder(here.inner, options) }
                     is Place.Search -> search(here)
@@ -287,6 +289,23 @@ class Browser(app: Application) : AndroidViewModel(app) {
     fun toggleGrid() {
         grid = !grid
         settings.edit { putBoolean("grid", grid) }
+    }
+
+    // ---- Ferry
+
+    /** What was chosen to be sent, until a device is. */
+    var outgoing by mutableStateOf(emptyList<String>())
+        private set
+
+    fun sendWithFerry() {
+        val paths = selection.toList()
+        go(Place.Ferry)
+        outgoing = paths
+    }
+
+    fun sendTo(peer: FerryPeer) {
+        FerryHost.send(peer, outgoing)
+        outgoing = emptyList()
     }
 
     // ---- the items

@@ -9,6 +9,8 @@ import kotlin.concurrent.thread
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
+        Jobs.init(this)
+        FerryHost.init(this)
         thread(name = "start") {
             // what was opened from archives the last time
             File(cacheDir, OPENED).deleteRecursively()

@@ -16,6 +16,9 @@ use rf_core::sort::{SortDir, SortKey, SortSpec};
 uniffi::setup_scaffolding!();
 
 mod archive;
+// (the same calls for every app on UniFFI: one file, the Mac app's)
+#[path = "../../rf-mac/src/ferry.rs"]
+mod ferry;
 mod job;
 mod kind;
 mod ops;

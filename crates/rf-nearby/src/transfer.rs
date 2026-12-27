@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
 
+use crate::pack;
 use crate::proto::{self, Answer, Done, FileHeader, Hello, Item, Outcome, PairConfirm, Purpose, SpeedReport};
 use crate::{EstimateSource, Inner, Offer, SpeedResult, TransferResult, Visibility};
 
@@ -18,7 +19,7 @@ const PARALLEL: usize = 4;
 const RECEIVING: usize = 16;
 const CHUNK: usize = 1 << 20;
 /// What the sender reads and the receiver writes at a time.
-const BLOCK: usize = 4 << 20;
+const BLOCK: usize = pack::BLOCK;
 /// How long the other side may take to say yes to an offer or a pairing code.
 const DECISION: Duration = Duration::from_secs(180);
 const CONNECT: Duration = Duration::from_secs(6);
@@ -137,6 +138,8 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
     let total: u64 = items.iter().map(|i| i.size).sum();
     let resumed = answer.resume.iter().sum::<u64>().min(total);
     let done = Arc::new(AtomicU64::new(resumed));
+    let sent = Arc::new(AtomicU64::new(0));
+    let packed = inner.packing.load(Ordering::Relaxed) && answer.codecs.iter().any(|c| c == pack::CODEC);
     let ticker = progress_ticker(inner.clone(), tid, done.clone(), total);
     let started = std::time::Instant::now();
 
@@ -145,10 +148,10 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
     for (index, (item, source)) in items.iter().zip(&sources).enumerate() {
         let Some(source) = source.clone() else { continue };
         let offset = answer.resume.get(index).copied().unwrap_or(0).min(item.size);
-        let (conn, sem, done) = (conn.clone(), sem.clone(), done.clone());
+        let (conn, sem, done, sent) = (conn.clone(), sem.clone(), done.clone(), sent.clone());
         tasks.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await?;
-            send_file(&conn, index as u32, &source, offset, &done).await
+            send_file(&conn, index as u32, &source, offset, packed, &done, &sent).await
         }));
     }
     let mut hashes = vec![String::new(); items.len()];
@@ -163,7 +166,8 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
     proto::write_frame(&mut ctl_send, &Done { hashes }).await?;
     // (the other side checks every file before it answers: give it time for a big transfer)
     let outcome: Outcome = tokio::time::timeout(Duration::from_secs(600), proto::read_frame(&mut ctl_recv)).await.map_err(|_| anyhow!("the device did not confirm"))??;
-    let moved = total - resumed;
+    // (what went over the network, not what the files hold: the speed is the network's)
+    let moved = sent.load(Ordering::Relaxed);
     if outcome.ok && moved >= SPEED_FROM_TRANSFER_MIN {
         inner.note_speed(&crate::identity::id_of(&fp), rate(moved, started.elapsed().as_micros() as u64), EstimateSource::Transfer, rtt_ms(&conn));
     }
@@ -173,13 +177,12 @@ async fn send_inner(inner: &Arc<Inner>, tid: u64, addrs: &[SocketAddr], peer_id:
     if outcome.ok { Ok(()) } else { Err(anyhow!("{}", outcome.error.unwrap_or_else(|| "the device could not keep the files".into()))) }
 }
 
-/// Sends one file from `offset` on a stream of its own; returns its BLAKE3 (of the whole file).
 /// Sends one file from `offset` on a stream of its own; returns its BLAKE3 (of the whole file). The file is read and hashed on a thread
 /// of its own in big blocks, a few ahead of the network: reading it through the runtime a megabyte at a time cost a fifth of the speed.
-async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u64, done: &AtomicU64) -> anyhow::Result<String> {
+async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u64, packed: bool, done: &AtomicU64, sent: &AtomicU64) -> anyhow::Result<String> {
     let mut stream = conn.open_uni().await?;
-    proto::write_frame(&mut stream, &FileHeader { index, offset }).await?;
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(4);
+    proto::write_frame(&mut stream, &FileHeader { index, offset, codec: packed.then(|| pack::CODEC.to_string()) }).await?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<u8>, usize)>(4);
     let path = path.to_path_buf();
     let reader = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
         use std::io::Read as _;
@@ -205,16 +208,23 @@ async fn send_file(conn: &quinn::Connection, index: u32, path: &Path, offset: u6
             }
             buf.truncate(n);
             hasher.update(&buf);
-            if tx.blocking_send(buf).is_err() {
+            if packed && let Some(smaller) = pack::pack(&buf) {
+                buf = smaller;
+            }
+            if tx.blocking_send((buf, n)).is_err() {
                 // (the sending side gave up: its error is the one that counts)
                 break;
             }
         }
         Ok(hasher.finalize().to_hex().to_string())
     });
-    while let Some(buf) = rx.recv().await {
+    while let Some((buf, plain)) = rx.recv().await {
+        if packed {
+            stream.write_all(&pack::head(buf.len(), plain)).await?;
+        }
         stream.write_all(&buf).await?;
-        done.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        sent.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        done.fetch_add(plain as u64, Ordering::Relaxed);
     }
     let hash = reader.await??;
     stream.finish()?;
@@ -287,6 +297,12 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming, before_hello
             inner.track(tid, conn.clone());
             let r = receive(&inner, tid, &conn, &mut ctl_send, &mut ctl_recv, &hello, &fp, items).await;
             let declined = matches!(&r, Err(e) if e.downcast_ref::<Declined>().is_some());
+            if declined {
+                // (the connection ends with this function: closed at once, it could end before the reason had arrived, and the
+                // sender read "connection lost" instead of "declined")
+                let _ = ctl_send.finish();
+                let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+            }
             let result = (!declined).then(|| result_of(&inner, tid, r));
             inner.forget_transfer(tid);
             if let Some(result) = result {
@@ -304,6 +320,26 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming, before_hello
 fn top_names(items: &[Item]) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
     items.iter().map(|i| i.path.split('/').next().unwrap_or_default()).filter(|top| seen.insert(*top)).map(String::from).collect()
+}
+
+/// The next bytes of a file's stream and how many of the file's they stand for; `None` at its end.
+async fn next_piece(stream: &mut quinn::RecvStream, packed: bool) -> anyhow::Result<Option<(Vec<u8>, usize)>> {
+    let Some(first) = stream.read_chunk(if packed { 8 } else { CHUNK }, true).await? else { return Ok(None) };
+    if !packed {
+        return Ok(Some((first.bytes.to_vec(), first.bytes.len())));
+    }
+    let mut head = [0; 8];
+    let got = first.bytes.len();
+    head[..got].copy_from_slice(&first.bytes);
+    stream.read_exact(&mut head[got..]).await?;
+    let (travels, plain) = pack::read_head(head)?;
+    // (the memory grows with what arrives, as in `proto::read_frame_within`)
+    let mut block = Vec::new();
+    while block.len() < travels {
+        let chunk = stream.read_chunk(travels - block.len(), true).await?.ok_or_else(|| anyhow!("the stream ended inside a block"))?;
+        block.extend_from_slice(&chunk.bytes);
+    }
+    Ok(Some((block, plain)))
 }
 
 /// An offer this side said no to (or the user did, or nobody answered): nothing to report as a failed transfer.
@@ -327,7 +363,7 @@ async fn receive(
     fp: &str,
     items: Vec<Item>,
 ) -> anyhow::Result<Vec<String>> {
-    let decline = |reason: &str| Answer { accept: false, reason: Some(reason.to_string()), resume: Vec::new() };
+    let decline = |reason: &str| Answer { accept: false, reason: Some(reason.to_string()), resume: Vec::new(), codecs: Vec::new() };
     if items.iter().any(|i| proto::safe_parts(&i.path).is_none()) {
         proto::write_frame(ctl_send, &decline("a file name is not allowed")).await?;
         return Err(Declined.into());
@@ -389,32 +425,44 @@ async fn receive(
     // everything is written at its staging path and takes its real name only once the whole transfer checks out
     let stages: Vec<PathBuf> = targets.iter().map(|t| staging(&dest, t)).collect();
     // (what an earlier attempt left there is a file or a folder of ours; a link in its place would be written through)
+    // (each asked once, and what lies in one that is not there is not looked for: a phone's shared storage takes milliseconds
+    // for every question, which was seconds for a folder of many files)
+    let mut begun = std::collections::HashMap::new();
     for t in &targets {
         let top = staging(&dest, &top_of(&dest, t));
-        anyhow::ensure!(!std::fs::symlink_metadata(&top).is_ok_and(|m| m.is_symlink()), "{} is a link", top.display());
+        if let std::collections::hash_map::Entry::Vacant(new) = begun.entry(top) {
+            let there = std::fs::symlink_metadata(new.key());
+            anyhow::ensure!(!there.as_ref().is_ok_and(|m| m.is_symlink()), "{} is a link", new.key().display());
+            new.insert(there.is_ok());
+        }
     }
     let resume: Vec<u64> = items
         .iter()
-        .zip(&stages)
-        .map(|(i, s)| if !i.is_file() { 0 } else { std::fs::metadata(s).map(|m| m.len()).ok().filter(|&l| l <= i.size).unwrap_or(0) })
+        .zip(stages.iter().zip(&targets))
+        .map(|(i, (s, t))| if !i.is_file() || !begun[&staging(&dest, &top_of(&dest, t))] { 0 } else { std::fs::metadata(s).map(|m| m.len()).ok().filter(|&l| l <= i.size).unwrap_or(0) })
         .collect();
-    proto::write_frame(ctl_send, &Answer { accept: true, reason: None, resume: resume.clone() }).await?;
+    let codecs = if inner.packing.load(Ordering::Relaxed) { vec![pack::CODEC.to_string()] } else { Vec::new() };
+    proto::write_frame(ctl_send, &Answer { accept: true, reason: None, resume: resume.clone(), codecs }).await?;
     let started = std::time::Instant::now();
 
     let done = Arc::new(AtomicU64::new(resume.iter().sum()));
+    let came = Arc::new(AtomicU64::new(0));
     let ticker = progress_ticker(inner.clone(), tid, done.clone(), total);
     let files = items.iter().filter(|i| i.is_file()).count();
     let stages = Arc::new(stages);
     let sizes: Arc<Vec<u64>> = Arc::new(items.iter().map(|i| i.size).collect());
     let resume = Arc::new(resume);
     let is_file: Arc<Vec<bool>> = Arc::new(items.iter().map(|i| i.is_file()).collect());
+    let times: Arc<Vec<Option<i64>>> = Arc::new(items.iter().map(|i| i.mtime).collect());
+    let made = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<PathBuf>::new()));
     let room = Arc::new(tokio::sync::Semaphore::new(RECEIVING));
     let mut tasks = Vec::new();
     for _ in 0..files {
         let place = room.clone().acquire_owned().await?;
         let mut stream = conn.accept_uni().await?;
         let is_file = is_file.clone();
-        let (stages, sizes, resume, done) = (stages.clone(), sizes.clone(), resume.clone(), done.clone());
+        let (stages, sizes, resume, done, came) = (stages.clone(), sizes.clone(), resume.clone(), done.clone(), came.clone());
+        let (times, made) = (times.clone(), made.clone());
         tasks.push(tokio::spawn(async move {
             let _place = place;
             let header: FileHeader = proto::read_frame(&mut stream).await?;
@@ -424,18 +472,30 @@ async fn receive(
             // (a stream may start no later than what this side said it already has: a later start made the file that long
             // without its bytes being sent, and the sender can hash zeros as easily as anything; reported privately)
             anyhow::ensure!(header.offset <= resume[index] && header.offset <= sizes[index], "offset past what was asked for");
-            if let Some(dir) = stage.parent() {
+            if let Some(dir) = stage.parent()
+                && !made.lock().unwrap_or_else(|e| e.into_inner()).contains(dir)
+            {
                 tokio::fs::create_dir_all(dir).await?;
+                made.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_path_buf());
             }
+            let time = times[index];
             // the file is written, and hashed as it is written, on a thread of its own (the network hands over small pieces: one
             // trip to the runtime's file threads each cost a fifth of the speed, and hashing it all again at the end took minutes)
             let offset = header.offset;
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1024);
+            let packed = match header.codec.as_deref() {
+                None => false,
+                Some(pack::CODEC) => true,
+                Some(other) => bail!("files packed with {other} cannot be read here"),
+            };
+            // (a piece as it is is what one packet or a few brought, a block is up to 4 MiB)
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<(Vec<u8>, usize)>(if packed { 2 } else { 1024 });
             let path = stage.clone();
             let writer = tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
                 use std::io::{Read as _, Seek as _, Write as _};
-                let mut file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path)?;
-                file.set_len(offset)?;
+                let mut file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(offset == 0).open(&path)?;
+                if offset > 0 {
+                    file.set_len(offset)?;
+                }
                 let mut hasher = blake3::Hasher::new();
                 // (what an earlier attempt left counts in the hash too)
                 if offset > 0 {
@@ -451,23 +511,28 @@ async fn receive(
                 }
                 file.seek(std::io::SeekFrom::Start(offset))?;
                 let mut out = std::io::BufWriter::with_capacity(BLOCK, file);
-                while let Some(piece) = rx.blocking_recv() {
+                while let Some((piece, plain)) = rx.blocking_recv() {
+                    let piece = pack::unpack(piece, plain)?;
                     hasher.update(&piece);
                     out.write_all(&piece)?;
                 }
                 out.flush()?;
+                // (while it is open: opening every file once more for its time took a phone as long as writing them all)
+                if let Some(ms) = time {
+                    keep_time(out.get_ref(), ms, &path);
+                }
                 Ok(hasher.finalize().to_hex().to_string())
             });
             let mut written = offset;
-            while let Some(chunk) = stream.read_chunk(CHUNK, true).await? {
-                written += chunk.bytes.len() as u64;
+            while let Some((piece, plain)) = next_piece(&mut stream, packed).await? {
+                written += plain as u64;
                 anyhow::ensure!(written <= sizes[index], "more bytes than offered");
-                let n = chunk.bytes.len() as u64;
-                if tx.send(chunk.bytes.to_vec()).await.is_err() {
+                came.fetch_add(piece.len() as u64, Ordering::Relaxed);
+                if tx.send((piece, plain)).await.is_err() {
                     // (the writer stopped: its error is the one that counts)
                     break;
                 }
-                done.fetch_add(n, Ordering::Relaxed);
+                done.fetch_add(plain as u64, Ordering::Relaxed);
             }
             drop(tx);
             let hash = writer.await??;
@@ -503,7 +568,7 @@ async fn receive(
             failure = Some(format!("{} arrived damaged", item.path));
             continue;
         }
-        keep_attributes(stage, item);
+        keep_mode(stage, item);
     }
     // links last: none exists while files are written, so no file can be written through one
     let mut tops: Vec<String> = Vec::new();
@@ -542,7 +607,7 @@ async fn receive(
     }
     let outcome = Outcome { ok: failure.is_none(), error: failure.clone() };
     proto::write_frame(ctl_send, &outcome).await?;
-    let moved = total.saturating_sub(resume.iter().sum());
+    let moved = came.load(Ordering::Relaxed);
     if failure.is_none() && moved >= SPEED_FROM_TRANSFER_MIN {
         inner.note_speed(&hello.id, rate(moved, started.elapsed().as_micros() as u64), EstimateSource::Transfer, rtt_ms(conn));
     }
@@ -603,22 +668,25 @@ fn free_name(dest: &Path, name: &str) -> String {
     (2..).map(|n| numbered(name, n)).find(|n| !dest.join(n).exists()).unwrap_or_else(|| name.to_string())
 }
 
-/// A received file keeps the sender's modification time and, on Unix, its permission bits. Failures are only logged.
-fn keep_attributes(target: &Path, item: &Item) {
-    if let Some(ms) = item.mtime
-        && let Ok(f) = std::fs::OpenOptions::new().write(true).open(target)
-    {
-        // (the sender's number: one past what a time can hold was a panic, which ends the program; reported privately)
-        let when = std::time::UNIX_EPOCH.checked_add(Duration::from_millis(ms.max(0) as u64));
-        if let Some(Err(e)) = when.map(|w| f.set_modified(w)) {
-            log::info!("nearby: cannot set the time of {}: {e}", target.display());
-        }
+/// A received file keeps the sender's modification time. A failure is only logged.
+fn keep_time(file: &std::fs::File, ms: i64, path: &Path) {
+    // (the sender's number: one past what a time can hold was a panic, which ends the program; reported privately)
+    let when = std::time::UNIX_EPOCH.checked_add(Duration::from_millis(ms.max(0) as u64));
+    if let Some(Err(e)) = when.map(|w| file.set_modified(w)) {
+        log::info!("nearby: cannot set the time of {}: {e}", path.display());
     }
-    #[cfg(unix)]
+}
+
+/// And, on Unix, its permission bits: at the end, or a read-only file could not go on after its transfer broke off. A phone's shared
+/// storage has none.
+fn keep_mode(target: &Path, item: &Item) {
+    #[cfg(all(unix, not(target_os = "android")))]
     if let Some(mode) = item.mode {
         use std::os::unix::fs::PermissionsExt as _;
         let _ = std::fs::set_permissions(target, std::fs::Permissions::from_mode(mode & 0o777));
     }
+    #[cfg(not(all(unix, not(target_os = "android"))))]
+    let _ = (target, item);
 }
 
 /// A path as the Mac's file system compares it: letter case and the two ways to write an accented letter make no difference. (By the
@@ -833,14 +901,14 @@ async fn speed_serve(inner: &Arc<Inner>, conn: &quinn::Connection, send: &mut qu
         None
     };
     if let Some(reason) = reason {
-        proto::write_frame(send, &Answer { accept: false, reason: Some(reason.to_string()), resume: Vec::new() }).await?;
+        proto::write_frame(send, &Answer { accept: false, reason: Some(reason.to_string()), resume: Vec::new(), codecs: Vec::new() }).await?;
         // (the answer must arrive before the connection goes: the other side closes it once it has read it)
         let _ = send.finish();
         let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
         return Ok(());
     }
     let r = async {
-        proto::write_frame(send, &Answer { accept: true, reason: None, resume: Vec::new() }).await?;
+        proto::write_frame(send, &Answer { accept: true, reason: None, resume: Vec::new(), codecs: Vec::new() }).await?;
         inner.note_rtt(peer_id, rtt_ms(conn));
         let stream = tokio::time::timeout(SPEED_TIME * 2, conn.accept_uni()).await.map_err(|_| anyhow!("nothing came"))??;
         let (bytes, micros) = measure(stream).await?;

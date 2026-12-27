@@ -3,7 +3,7 @@
     <string name="app_name" translatable="false">rustyfiles</string>
 
     <string name="access_title">Access to your files</string>
-    <string name="access_text">rustyfiles shows, copies and moves the files on this device. Android asks you to allow that in its settings. Nothing leaves the device: the app has no access to the network.</string>
+    <string name="access_text">rustyfiles shows, copies and moves the files on this device. Android asks you to allow that in its settings. Nothing leaves the device by itself: only Ferry, once you turn it on, sends the files you choose to a device you choose.</string>
     <string name="access_button">Allow access</string>
 
     <string name="storages">Storage</string>
@@ -43,6 +43,45 @@
     <string name="detail_type">Type</string>
     <string name="detail_pixels">Dimensions</string>
     <string name="cannot_show">This file cannot be shown here.</string>
+
+    <string name="ferry">Ferry</string>
+    <string name="ferry_use">Use Ferry</string>
+    <string name="ferry_about">Sends files straight to rustyfiles on your computers and phones in the same Wi-Fi, encrypted and without a server.</string>
+    <string name="ferry_send_with">Send with Ferry</string>
+    <string name="ferry_send">Send</string>
+    <string name="ferry_nearby">Devices nearby</string>
+    <string name="ferry_looking">Looking for devices… Open rustyfiles on the other device, turn on Ferry there, and use the same Wi-Fi on both.</string>
+    <string name="ferry_away">Paired, not here now</string>
+    <string name="ferry_is_paired">Paired</string>
+    <string name="ferry_about_speed">about %1$s</string>
+    <string name="ferry_pair">Pair</string>
+    <string name="ferry_forget">Forget this device</string>
+    <string name="ferry_measure">Test speed</string>
+    <string name="ferry_speed">Sending %1$s, receiving %2$s</string>
+    <string name="ferry_who">Who can see this phone</string>
+    <string name="ferry_who_paired">Paired devices</string>
+    <string name="ferry_who_everyone">Everyone for 10 minutes</string>
+    <string name="ferry_who_none">No one</string>
+    <string name="ferry_page_seen">The others see it as “%1$s”. While this page is open, everyone in the network can, unless you choose “No one”.</string>
+    <string name="ferry_takes">Take files from paired devices without asking</string>
+    <string name="ferry_takes_about">They go to the folder %1$s. Files from others are always asked about.</string>
+    <string name="ferry_pair_with">Pair with %1$s?</string>
+    <string name="ferry_same_code">Does the other device show the same code?</string>
+    <string name="ferry_code_same">It is the same</string>
+    <string name="ferry_code_differs">No</string>
+    <string name="ferry_paired">Paired</string>
+    <string name="ferry_not_paired">Not paired</string>
+    <string name="ferry_offer">%1$s wants to send you files</string>
+    <string name="ferry_stranger">This device is not paired with yours.</string>
+    <string name="ferry_accept">Accept</string>
+    <string name="ferry_decline">Decline</string>
+    <string name="ferry_no_room">There is not enough room for these files.</string>
+    <string name="ferry_sending">Sending to</string>
+    <string name="ferry_receiving">Receiving from</string>
+    <string name="ferry_sent">Sent to %1$s</string>
+    <string name="ferry_failed">The transfer did not work.</string>
+    <string name="ferry_gone">That device is not here any more.</string>
+    <string name="ferry_problem">Devices cannot be found just now: %1$s</string>
 
     <string name="back">Back</string>
     <string name="more">More</string>
@@ -102,6 +141,14 @@
     <string name="job_compress">Compressing</string>
     <string name="job_channel">Copying and other work</string>
 
+    <plurals name="ferry_choose">
+        <item quantity="one">Choose where to send %1$d item</item>
+        <item quantity="other">Choose where to send %1$d items</item>
+    </plurals>
+    <plurals name="ferry_received">
+        <item quantity="one">%1$d item from %2$s is in your downloads</item>
+        <item quantity="other">%1$d items from %2$s are in your downloads</item>
+    </plurals>
     <plurals name="files">
         <item quantity="one">%1$d file</item>
         <item quantity="other">%1$d files</item>

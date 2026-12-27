@@ -15,7 +15,7 @@ DNS-SD over mDNS. Every device that is visible registers:
 |---|---|
 | `id` | device id (see Identity) |
 | `name` | the name to show ("Özer's PC") |
-| `os` | `windows`, `macos`, `linux` |
+| `os` | `windows`, `macos`, `linux`, `android` |
 | `proto` | protocol version, `1` |
 | `vis` | `trusted` (lists only for its trusted devices) or `everyone` |
 | `link` | optional: its network link and rate in Mbit/s, `wifi:866`, `ethernet:1000`, `other:100` (for a first speed estimate) |
@@ -72,6 +72,20 @@ and reserved device names (CON, NUL, COM1...) get a leading `_`.
    folder under `<folder>.ferrying/` ("still on its way"). It checks the BLAKE3 of every file; when all match, each top-level item is renamed to its real name.
    Then `Outcome` `{ "ok": true, "error": null }`. A file whose hash does not match is deleted and `ok` is false; the other parts
    stay where they are, so sending the same items again resumes them (`resume` offsets) and sends the damaged file anew.
+
+### Packed files
+
+An accepting `Answer` may name how the receiver can take packed files: `"codecs": ["zstd"]`. Without it (or with none the sender knows)
+files travel as above. With it the sender may add `"codec": "zstd"` to a file's header `{ "index": i, "offset": n, "codec": "zstd" }`; the
+stream then holds blocks instead of the bare bytes, each:
+
+- 4 bytes, big-endian: how many bytes of this block travel (`t`, at least 1)
+- 4 bytes, big-endian: how many bytes of the file it holds (`p`, at most 4 MiB, `t` <= `p`)
+- `t` bytes: the file's bytes as they are when `t` = `p`, else one zstd frame that unpacks to exactly `p` bytes
+
+Blocks stand alone. `offset`, `resume`, `size` and the hashes always count the file's own bytes, not the packed ones. A receiver ends
+the transfer on a block that breaks these rules and on a `codec` it did not name. Why and what it brings:
+[ferry-compression.md](ferry-compression.md).
 
 Final paths: under the destination folder the receiver chose. A top-level name that is already taken there gets ` (2)`, ` (3)`...
 before its extension. Names are compared without regard to letter case (NTFS and APFS are case-insensitive), so two items that

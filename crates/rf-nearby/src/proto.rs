@@ -68,12 +68,19 @@ pub struct Answer {
     /// For each item of the offer, how many bytes the receiver already has (a transfer that broke off goes on from there).
     #[serde(default)]
     pub resume: Vec<u64>,
+    /// How the receiver can take packed files ([`crate::pack::CODEC`]). A version from before packing says nothing here, and gets
+    /// the files as they are.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub codecs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileHeader {
     pub index: u32,
     pub offset: u64,
+    /// The stream is blocks of [`crate::pack`], one of the ways the receiver named; none: the file's bytes as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
 }
 
 /// After the last file's stream: the BLAKE3 of every item (empty for folders), for the receiver to check before it keeps them.

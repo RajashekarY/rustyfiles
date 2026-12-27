@@ -1,2 +1,8 @@
 [bindings.kotlin]
 package_name = "com.rustyfiles.core"
+
+# Kotlin's exceptions have a `message` of their own already
+[bindings.kotlin.rename]
+"FerryError.Network.message" = "detail"
+"FerryError.UnknownPeer.message" = "detail"
+"FerryError.Io.message" = "detail"

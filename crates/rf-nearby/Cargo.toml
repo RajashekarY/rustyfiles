@@ -20,6 +20,7 @@ mdns-sd = "0.13"
 blake3 = "1"
 unicode-normalization = "0.1"
 ring = "0.17"
+zstd.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
