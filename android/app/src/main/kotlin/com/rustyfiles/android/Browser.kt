@@ -13,14 +13,23 @@ import androidx.lifecycle.viewModelScope
 import com.rustyfiles.core.Archive
 import com.rustyfiles.core.ArchiveException
 import com.rustyfiles.core.ArchiveFormat
+import com.rustyfiles.core.ConvertOptions
+import com.rustyfiles.core.ConvertTarget
+import com.rustyfiles.core.DuplicateGroup
+import com.rustyfiles.core.Duplicates
 import com.rustyfiles.core.Failure
 import com.rustyfiles.core.FerryPeer
 import com.rustyfiles.core.FileItem
 import com.rustyfiles.core.FileKind
 import com.rustyfiles.core.FsException
 import com.rustyfiles.core.JobOutcome
+import com.rustyfiles.core.JobProgress
 import com.rustyfiles.core.KindTotal
 import com.rustyfiles.core.ListOptions
+import com.rustyfiles.core.NamePair
+import com.rustyfiles.core.RenameRule
+import com.rustyfiles.core.Renamed
+import com.rustyfiles.core.Renaming
 import com.rustyfiles.core.Scan
 import com.rustyfiles.core.SearchJob
 import com.rustyfiles.core.SortColumn
@@ -29,7 +38,9 @@ import com.rustyfiles.core.createFolder
 import com.rustyfiles.core.isArchive
 import com.rustyfiles.core.listFolder
 import com.rustyfiles.core.rename
+import com.rustyfiles.core.renameAll
 import com.rustyfiles.core.startCompress
+import com.rustyfiles.core.startConvert
 import com.rustyfiles.core.startCopy
 import com.rustyfiles.core.startExtract
 import com.rustyfiles.core.startMove
@@ -67,6 +78,11 @@ data class Trashed(val root: String, val item: TrashItem)
 /** What the viewer shows: [items] to go through, starting at [start]. [onDisk]: not taken out of an archive. */
 class Viewing(val items: List<FileItem>, val start: Int, val onDisk: Boolean)
 
+/** A way through the folders with its own way back. */
+class Tab(vararg places: Place) {
+    val stack = mutableStateListOf(*places)
+}
+
 /** A line at the bottom of the screen; [undo] is offered with it. */
 class Note(val text: String, val undo: (() -> Unit)? = null)
 
@@ -74,7 +90,10 @@ class Browser(app: Application) : AndroidViewModel(app) {
     private val context: Context get() = getApplication()
     private val settings = app.getSharedPreferences("browser", Context.MODE_PRIVATE)
 
-    private val stack = mutableStateListOf<Place>(Place.Home)
+    val tabs = mutableStateListOf(Tab(Place.Home))
+    var tab by mutableStateOf(tabs.first())
+        private set
+    private val stack get() = tab.stack
     val place get() = stack.last()
 
     var volumes by mutableStateOf(emptyList<Volume>())
@@ -114,6 +133,14 @@ class Browser(app: Application) : AndroidViewModel(app) {
     var kinds by mutableStateOf(emptyMap<FileKind, KindTotal>())
         private set
 
+    var duplicates by mutableStateOf(emptyList<DuplicateGroup>())
+        private set
+
+    /** How far the files are compared, while they are. */
+    var comparing by mutableStateOf<JobProgress?>(null)
+        private set
+    private var comparison: Duplicates? = null
+
     private val scan = MutableStateFlow<Scan?>(null)
     private var scanJob: Job? = null
     private var scannedAt = 0L
@@ -138,13 +165,32 @@ class Browser(app: Application) : AndroidViewModel(app) {
         show()
     }
 
-    /** False at the start: the app closes. */
+    fun openTab(vararg places: Place = arrayOf(Place.Home)) {
+        val new = Tab(*places)
+        tabs.add(tabs.indexOf(tab) + 1, new)
+        showTab(new)
+    }
+
+    fun showTab(to: Tab) {
+        if (to === tab) return
+        tab = to
+        show()
+    }
+
+    fun closeTab(which: Tab) {
+        if (tabs.size == 1) return
+        val at = tabs.indexOf(which)
+        tabs.removeAt(at)
+        if (which === tab) showTab(tabs[(at - 1).coerceAtLeast(0)])
+    }
+
+    /** False at the start of the only tab: the app closes. */
     fun back(): Boolean {
         if (selection.isNotEmpty()) {
             selection = emptySet()
             return true
         }
-        if (stack.size == 1) return false
+        if (stack.size == 1) return (tabs.size > 1).also { if (it) closeTab(tab) }
         stack.removeAt(stack.lastIndex)
         show()
         return true
@@ -156,6 +202,8 @@ class Browser(app: Application) : AndroidViewModel(app) {
         if (place !is Place.InArchive) viewModelScope.launch { forgetOpened() }
         items = emptyList()
         trash = emptyList()
+        duplicates = emptyList()
+        comparing = null
         refresh()
     }
 
@@ -218,6 +266,11 @@ class Browser(app: Application) : AndroidViewModel(app) {
                     Place.Recent -> items = gathered(null, ListOptions(SortColumn.MODIFIED, false, false), 300u)
                     Place.Largest -> items = gathered(null, ListOptions(SortColumn.SIZE, false, false), 200u)
                     is Place.Kind -> items = gathered(here.kind, options, 20_000u)
+                    Place.Duplicates -> {
+                        val compared = compared()
+                        duplicates = withContext(Dispatchers.IO) { compared.groups() }
+                        items = duplicates.flatMap { it.files }
+                    }
                     is Place.Usage -> {
                         val scan = scan.filterNotNull().first()
                         items = withContext(Dispatchers.IO) { scan.usage(here.path) }
@@ -246,6 +299,30 @@ class Browser(app: Application) : AndroidViewModel(app) {
                 loading = false
             }
         }
+    }
+
+    /** The comparison reads a lot: it goes on when the user leaves the page, and is there when they come back. */
+    private suspend fun compared(): Duplicates {
+        val it = comparison ?: Duplicates.start(scan.filterNotNull().first()).also { new -> comparison = new }
+        while (!it.isDone()) {
+            comparing = it.progress()
+            delay(150)
+        }
+        comparing = null
+        return it
+    }
+
+    /** Also what has come since the last time. */
+    fun compareAgain() {
+        comparison?.cancel()
+        comparison = null
+        scan.value = null
+        rescan()
+        show()
+    }
+
+    override fun onCleared() {
+        comparison?.cancel()
     }
 
     private fun opened(at: Place.InArchive): Archive {
@@ -388,7 +465,12 @@ class Browser(app: Application) : AndroidViewModel(app) {
         selection = if (key in selection) selection - key else selection + key
     }
 
-    private val keys get() = if (place == Place.Trash) trash.map { it.key } else items.map { it.path }
+    /** What "select all" takes. Of files that are the same one always stays. */
+    private val keys get() = when (place) {
+        Place.Trash -> trash.map { it.key }
+        Place.Duplicates -> duplicates.flatMap { it.files.drop(1) }.map { it.path }
+        else -> items.map { it.path }
+    }
 
     val allSelected get() = selection.size == keys.size
 
@@ -440,6 +522,12 @@ class Browser(app: Application) : AndroidViewModel(app) {
         Jobs.start(context, R.string.job_compress) { startCompress(paths, dest, name, format, password) }
     }
 
+    fun convert(target: ConvertTarget, options: ConvertOptions) {
+        val paths = selection.toList()
+        selection = emptySet()
+        Jobs.start(context, R.string.job_convert) { startConvert(paths, target, options) }
+    }
+
     fun share() {
         share(selectedItems.filter { !it.isDir }.map { it.path })
         selection = emptySet()
@@ -456,8 +544,32 @@ class Browser(app: Application) : AndroidViewModel(app) {
         attempt {
             val new = rename(item.path, name)
             tellSystem(listOf(item.path, new))
-            keep(favourites.map { if (it == item.path || it.startsWith(item.path + "/")) new + it.removePrefix(item.path) else it })
+            follow(item.path, new)
         }.also { if (it == null) selection = emptySet() }
+
+    /** A favourite stays one under its new name. */
+    private fun follow(old: String, new: String) {
+        if (favourites.any { it == old || it.startsWith("$old/") }) keep(favourites.map { if (it == old || it.startsWith("$old/")) new + it.removePrefix(old) else it })
+    }
+
+    fun giveNames(names: Renaming, rule: RenameRule, whole: Boolean) {
+        val dir = (place as Place.Folder).path
+        selection = emptySet()
+        renamed(dir, undo = true) { names.apply(rule, whole) }
+    }
+
+    private fun renamed(dir: String, undo: Boolean, work: () -> Renamed) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { work() }
+            for (it in result.done) follow("$dir/${it.from}", "$dir/${it.to}")
+            tellSystem(result.done.flatMap { listOf("$dir/${it.from}", "$dir/${it.to}") })
+            Jobs.failures.update { it + result.failures }
+            val count = result.done.size
+            val back = result.done.map { NamePair(it.to, it.from) }
+            if (count > 0) note = Note(context.resources.getQuantityString(R.plurals.renamed, count, count), if (undo) ({ renamed(dir, undo = false) { renameAll(dir, back) } }) else null)
+            changed()
+        }
+    }
 
     private suspend fun attempt(work: () -> Unit): String? =
         try {

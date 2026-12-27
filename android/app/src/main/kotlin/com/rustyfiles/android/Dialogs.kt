@@ -218,4 +218,4 @@ fun DeleteDialog(count: Int, onDismiss: () -> Unit, onDelete: () -> Unit) {
 }
 
 @Composable
-private fun CancelButton(onDismiss: () -> Unit) = TextButton(onDismiss) { Text(stringResource(R.string.cancel)) }
+fun CancelButton(onDismiss: () -> Unit) = TextButton(onDismiss) { Text(stringResource(R.string.cancel)) }

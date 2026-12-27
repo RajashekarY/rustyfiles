@@ -52,6 +52,9 @@ object Jobs {
     val failures = MutableStateFlow<List<Failure>>(emptyList())
     val locked = MutableStateFlow<Locked?>(null)
 
+    /** What there is to say about a job that ended well, until it was shown. */
+    val news = MutableStateFlow<String?>(null)
+
     /** Counts up when a job has ended: what is on the screen may have changed on the disk. */
     val ended = MutableStateFlow(0)
 
@@ -97,6 +100,9 @@ object Jobs {
                 is JobOutcome.Finished -> {
                     failures.update { it + outcome.failures }
                     made = outcome.made
+                    // (the results are not always where the user is: a picture of the gallery is converted in its own folder)
+                    val done = if (title == R.string.job_convert && made.isNotEmpty()) listOf(context.resources.getQuantityString(R.plurals.converted, made.size, made.size)) else emptyList()
+                    (done + outcome.notes).takeIf { it.isNotEmpty() }?.let { news.value = it.joinToString("\n") }
                 }
                 is JobOutcome.PasswordNeeded ->
                     locked.value = Locked(name.orEmpty(), wrong = password != null) { start(context, title, name, it, job) }

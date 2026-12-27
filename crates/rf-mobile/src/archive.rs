@@ -180,7 +180,7 @@ mod tests {
 
     fn made(job: Arc<Job>) -> String {
         match job.wait() {
-            JobOutcome::Finished { made, failures } if failures.is_empty() && made.len() == 1 => made[0].clone(),
+            JobOutcome::Finished { made, failures, .. } if failures.is_empty() && made.len() == 1 => made[0].clone(),
             other => panic!("{other:?}"),
         }
     }

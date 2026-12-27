@@ -35,9 +35,19 @@ pub struct KindTotal {
     pub bytes: u64,
 }
 
-struct Found {
+pub(crate) struct Found {
     dir: Arc<Path>,
     entry: Entry,
+}
+
+impl Found {
+    pub fn size(&self) -> u64 {
+        self.entry.size
+    }
+
+    pub fn item(&self) -> FileItem {
+        FileItem::new(&self.entry, self.dir.join(&*self.entry.name).display().to_string())
+    }
 }
 
 #[derive(Default)]
@@ -112,7 +122,7 @@ impl Scan {
         let mut files: Vec<&Found> = self.files_found().iter().filter(|f| kind.is_none_or(|k| kind::of(&f.entry.ext) == k)).collect();
         files.par_sort_unstable_by(|a, b| spec.compare(&a.entry, &b.entry).then_with(|| a.dir.cmp(&b.dir)));
         files.truncate(limit as usize);
-        files.iter().map(|f| FileItem::new(&f.entry, f.dir.join(&*f.entry.name).display().to_string())).collect()
+        files.iter().map(|f| f.item()).collect()
     }
 
     /// What is in `path` now, the largest first, folders with the size the walk found for them.
@@ -128,7 +138,7 @@ impl Scan {
 }
 
 impl Scan {
-    fn files_found(&self) -> &[Found] {
+    pub(crate) fn files_found(&self) -> &[Found] {
         self.shared.tree.get().map_or(&[], |t| &t.files)
     }
 

@@ -21,8 +21,8 @@ impl Failure {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum JobOutcome {
-    /// Done, but for `failures`; `made` are the items that are new on the disk.
-    Finished { made: Vec<String>, failures: Vec<Failure> },
+    /// Done, but for `failures`; `made` are the items that are new on the disk, `notes` what else there is to know.
+    Finished { made: Vec<String>, failures: Vec<Failure>, notes: Vec<String> },
     /// Stopped by `cancel`. What was done before stays, the item in work was taken away again.
     Cancelled,
     /// The archive is encrypted and no password, or a wrong one, was given. Nothing was written.
@@ -81,11 +81,11 @@ impl Job {
 
 /// The whole job came to nothing.
 pub(crate) fn failed(path: &Path, detail: impl ToString) -> JobOutcome {
-    JobOutcome::Finished { made: Vec::new(), failures: vec![Failure::new(path, detail)] }
+    JobOutcome::Finished { made: Vec::new(), failures: vec![Failure::new(path, detail)], notes: Vec::new() }
 }
 
 pub(crate) fn finished(made: Vec<PathBuf>, failures: Vec<Failure>) -> JobOutcome {
-    JobOutcome::Finished { made: made.iter().map(|p| p.display().to_string()).collect(), failures }
+    JobOutcome::Finished { made: made.iter().map(|p| p.display().to_string()).collect(), failures, notes: Vec::new() }
 }
 
 #[uniffi::export]

@@ -32,6 +32,8 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -57,9 +59,12 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.material3.InputChip
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -84,9 +89,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.rustyfiles.core.FileItem
 import com.rustyfiles.core.FileKind
 import com.rustyfiles.core.SortColumn
+import com.rustyfiles.core.convertTargets
 import java.io.File
 
-private enum class Ask { NEW_FOLDER, RENAME, COMPRESS, DETAILS, DELETE_FOREVER }
+private enum class Ask { NEW_FOLDER, RENAME, RENAME_ALL, CONVERT, COMPRESS, DETAILS, DELETE_FOREVER }
 
 @Composable
 fun BrowserScreen(b: Browser, onLeave: () -> Unit) {
@@ -96,8 +102,8 @@ fun BrowserScreen(b: Browser, onLeave: () -> Unit) {
     BackHandler { if (!b.back()) onLeave() }
 
     // where each folder was scrolled to, for the way back
-    val lists = remember { HashMap<Place, LazyListState>() }
-    val grids = remember { HashMap<Place, LazyGridState>() }
+    val lists = remember { HashMap<Pair<Tab, Place>, LazyListState>() }
+    val grids = remember { HashMap<Pair<Tab, Place>, LazyGridState>() }
 
     val note = b.note
     LaunchedEffect(note) {
@@ -111,6 +117,7 @@ fun BrowserScreen(b: Browser, onLeave: () -> Unit) {
         topBar = {
             Column {
                 Bar(b) { ask = it }
+                if (b.tabs.size > 1) Tabs(b)
                 if (b.place is Place.Folder || b.place is Place.InArchive || b.place is Place.Usage) Crumbs(b)
             }
         },
@@ -120,17 +127,19 @@ fun BrowserScreen(b: Browser, onLeave: () -> Unit) {
         Column(Modifier.padding(padding).fillMaxSize()) {
             if (b.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             val place = b.place
+            val at = b.tab to place
             when {
                 b.error != null -> Message(b.error!!) { TextButton(b::refresh) { Text(stringResource(R.string.retry)) } }
                 place == Place.Home -> Home(b)
                 place == Place.Ferry -> FerryScreen(b)
                 place == Place.Trash -> if (b.trash.isEmpty() && !b.loading) Message(stringResource(R.string.empty_trash_text)) else TrashList(b)
+                place == Place.Duplicates -> DuplicateList(b, lists.getOrPut(at) { LazyListState() })
                 b.items.isEmpty() -> if (!b.loading && (place !is Place.Search || place.query.isNotBlank())) {
                     Message(stringResource(if (place is Place.Search) R.string.no_hits else R.string.empty_folder))
                 }
-                place is Place.Usage -> UsageList(b, place, lists.getOrPut(place) { LazyListState() })
-                b.grid && place != Place.Largest -> Grid(b, grids.getOrPut(place) { LazyGridState() })
-                else -> Rows(b, lists.getOrPut(place) { LazyListState() })
+                place is Place.Usage -> UsageList(b, place, lists.getOrPut(at) { LazyListState() })
+                b.grid && place != Place.Largest -> Grid(b, grids.getOrPut(at) { LazyGridState() })
+                else -> Rows(b, lists.getOrPut(at) { LazyListState() })
             }
         }
     }
@@ -142,6 +151,8 @@ fun BrowserScreen(b: Browser, onLeave: () -> Unit) {
             val stem = if (item.isDir || item.ext.isEmpty()) item.name.length else item.name.length - item.ext.length - 1
             NameDialog(stringResource(R.string.rename), item.name, stem, close) { b.giveName(item, it) }
         }
+        Ask.RENAME_ALL -> (b.place as? Place.Folder)?.let { RenameAllDialog(it.path, b.selectedItems, close, b::giveNames) }
+        Ask.CONVERT -> b.selectedItems.takeIf { it.isNotEmpty() }?.let { ConvertDialog(it, close, b::convert) }
         Ask.COMPRESS -> {
             val items = b.selectedItems
             val start = items.singleOrNull()?.name?.substringBeforeLast('.')?.ifEmpty { null }
@@ -157,6 +168,11 @@ fun BrowserScreen(b: Browser, onLeave: () -> Unit) {
     LaunchedEffect(news) {
         b.note = Note(news ?: return@LaunchedEffect)
         FerryHost.news.value = null
+    }
+    val done by Jobs.news.collectAsStateWithLifecycle()
+    LaunchedEffect(done) {
+        b.note = Note(done ?: return@LaunchedEffect)
+        Jobs.news.value = null
     }
     val locked by Jobs.locked.collectAsStateWithLifecycle()
     locked?.let { PasswordDialog(it) { Jobs.locked.value = null } }
@@ -176,7 +192,7 @@ private fun Bar(b: Browser, ask: (Ask) -> Unit) {
             navigationIcon = { Button(R.drawable.ic_x, R.string.clear_selection, b::clearSelection) },
             actions = {
                 if (b.allSelected) TextButton(b::clearSelection) { Text(stringResource(R.string.deselect_all)) }
-                else TextButton(b::selectAll) { Text(stringResource(R.string.select_all)) }
+                else TextButton(b::selectAll) { Text(stringResource(if (place == Place.Duplicates) R.string.select_copies else R.string.select_all)) }
             },
             colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
         )
@@ -184,17 +200,9 @@ private fun Bar(b: Browser, ask: (Ask) -> Unit) {
     }
     TopAppBar(
         title = {
-            when (place) {
-                is Place.Search -> SearchField(place, b)
-                Place.Home -> Text(stringResource(R.string.app_name))
-                Place.Trash -> Text(stringResource(R.string.trash))
-                Place.Ferry -> Text(stringResource(R.string.ferry))
-                Place.Recent -> Text(stringResource(R.string.recent))
-                Place.Largest -> Text(stringResource(R.string.largest))
-                is Place.Kind -> Text(stringResource(nameOf(place.kind)))
-                is Place.Usage -> Text(stringResource(R.string.usage))
-                else -> Text(crumbs(place, b.names).last().name, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            }
+            // (each tab has a field of its own)
+            if (place is Place.Search) key(b.tab) { SearchField(place, b) }
+            else Text(titleOf(place, b), maxLines = 1, overflow = TextOverflow.Ellipsis)
         },
         navigationIcon = { if (place != Place.Home) Button(R.drawable.ic_arrow_left, R.string.back) { b.back() } },
         actions = {
@@ -208,7 +216,14 @@ private fun Bar(b: Browser, ask: (Ask) -> Unit) {
                     Button(R.drawable.ic_download, R.string.extract_here) { b.extractHere(place.file) }
                     ViewMenu(b)
                 }
-                Place.Home -> Button(R.drawable.ic_search, R.string.search) { b.go(Place.Search(Environment.getExternalStorageDirectory().path, "")) }
+                Place.Home -> {
+                    Button(R.drawable.ic_plus, R.string.new_tab) { b.openTab() }
+                    Button(R.drawable.ic_search, R.string.search) { b.go(Place.Search(Environment.getExternalStorageDirectory().path, "")) }
+                }
+                Place.Duplicates -> {
+                    if (b.items.isNotEmpty()) TextButton(b::selectAll) { Text(stringResource(R.string.select_copies)) }
+                    if (b.comparing == null) Button(R.drawable.ic_refresh_cw, R.string.refresh, b::compareAgain)
+                }
                 Place.Trash -> if (b.trash.isNotEmpty()) TextButton({ ask(Ask.DELETE_FOREVER) }) { Text(stringResource(R.string.empty_trash)) }
                 is Place.Kind -> ViewMenu(b)
                 Place.Ferry -> Button(R.drawable.ic_refresh_cw, R.string.refresh, FerryHost::refresh)
@@ -217,6 +232,38 @@ private fun Bar(b: Browser, ask: (Ask) -> Unit) {
             }
         },
     )
+}
+
+@Composable
+private fun titleOf(place: Place, b: Browser): String = when (place) {
+    is Place.Search -> place.query.ifBlank { stringResource(R.string.search) }
+    Place.Home -> stringResource(R.string.app_name)
+    Place.Trash -> stringResource(R.string.trash)
+    Place.Ferry -> stringResource(R.string.ferry)
+    Place.Recent -> stringResource(R.string.recent)
+    Place.Largest -> stringResource(R.string.largest)
+    Place.Duplicates -> stringResource(R.string.duplicates)
+    is Place.Kind -> stringResource(nameOf(place.kind))
+    is Place.Usage -> stringResource(R.string.usage)
+    is Place.Folder, is Place.InArchive -> crumbs(place, b.names).last().name
+}
+
+/** The open tabs, while there is more than one. */
+@Composable
+private fun Tabs(b: Browser) = LazyRow(
+    Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)).fillMaxWidth(),
+    rememberLazyListState().also { state -> LaunchedEffect(b.tab) { state.animateScrollToItem(b.tabs.indexOf(b.tab).coerceAtLeast(0)) } },
+    PaddingValues(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically,
+) {
+    items(b.tabs) { tab ->
+        InputChip(
+            tab === b.tab, { b.showTab(tab) }, { Text(titleOf(tab.stack.last(), b), Modifier.widthIn(max = 140.dp), maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            trailingIcon = {
+                Icon(painterResource(R.drawable.ic_x), stringResource(R.string.close_tab), Modifier.size(32.dp).clip(CircleShape).clickable(role = Role.Button) { b.closeTab(tab) }.padding(8.dp))
+            },
+        )
+    }
+    item { Button(R.drawable.ic_plus, R.string.new_tab) { b.openTab() } }
 }
 
 /** What can be done with the selected items: named, and at the bottom, where a thumb reaches. */
@@ -244,8 +291,11 @@ private fun SelectionActions(b: Browser, ask: (Ask) -> Unit) = Row(Modifier.fill
         val one = items.singleOrNull()
         if (one != null && !one.isDir) entry(R.drawable.ic_external_link, R.string.open_with) { b.openWith(one.path); b.clearSelection() }
         if (one != null && place.isGathered) entry(R.drawable.ic_folder, R.string.show_in_folder) { b.showInFolder(one) }
+        if (one != null && one.isDir) entry(R.drawable.ic_plus, R.string.open_in_tab) { b.openTab(Place.Home, Place.Folder(one.path)) }
         if (one != null && one.isDir) entry(R.drawable.ic_star, favouriteText(b, one.path)) { b.toggleFavourite(one.path); b.clearSelection() }
         if (one != null) entry(R.drawable.ic_pencil, R.string.rename) { ask(Ask.RENAME) }
+        else if (place is Place.Folder) entry(R.drawable.ic_pencil, R.string.rename_all) { ask(Ask.RENAME_ALL) }
+        if (items.none { it.isDir } && remember(items) { convertTargets(items.map { it.path }).isNotEmpty() }) entry(R.drawable.ic_repeat, R.string.convert) { ask(Ask.CONVERT) }
         // (search results lie in many folders: there is no "here")
         if (place is Place.Folder) {
             entry(R.drawable.ic_archive, R.string.compress) { ask(Ask.COMPRESS) }
@@ -272,6 +322,7 @@ private fun favouriteText(b: Browser, path: String) = if (path in b.favourites) 
 @Composable
 private fun ViewMenu(b: Browser) = Menu { close ->
     if (b.items.isNotEmpty()) MenuEntry(R.drawable.ic_copy_check, R.string.select_all) { close(); b.selectAll() }
+    MenuEntry(R.drawable.ic_plus, R.string.new_tab) { close(); b.openTab() }
     (b.place as? Place.Folder)?.path?.let { MenuEntry(R.drawable.ic_star, favouriteText(b, it)) { close(); b.toggleFavourite(it) } }
     if (b.grid) MenuEntry(R.drawable.ic_list, R.string.show_as_list) { close(); b.toggleGrid() }
     else MenuEntry(R.drawable.ic_layout_grid, R.string.show_as_grid) { close(); b.toggleGrid() }
@@ -419,7 +470,7 @@ private fun Home(b: Browser) {
         item { Kinds(b) }
         for ((place, icon, text) in listOf(
             Triple(Place.Recent, R.drawable.ic_clock, R.string.recent), Triple(Place.Largest, R.drawable.ic_chart_pie, R.string.largest),
-            Triple(Place.Ferry, R.drawable.ic_send, R.string.ferry),
+            Triple(Place.Duplicates, R.drawable.ic_files, R.string.duplicates), Triple(Place.Ferry, R.drawable.ic_send, R.string.ferry),
         )) item {
             ListItem(headlineContent = { Text(stringResource(text)) }, leadingContent = { Lead(icon) }, modifier = Modifier.clickable { b.go(place) })
         }
@@ -509,6 +560,42 @@ private fun UsageList(b: Browser, place: Place.Usage, state: LazyListState) {
     }
 }
 
+/** Files with the same content, a heading over each group. */
+@Composable
+private fun DuplicateList(b: Browser, state: LazyListState) {
+    val context = LocalContext.current
+    val progress = b.comparing
+    if (progress != null) {
+        val (done, total) = progress.doneBytes.toLong() to progress.totalBytes.toLong()
+        Column(Modifier.fillMaxSize().padding(32.dp), Arrangement.spacedBy(16.dp, Alignment.CenterVertically), Alignment.CenterHorizontally) {
+            Text(stringResource(R.string.comparing), color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+            LinearProgressIndicator({ if (total == 0L) 0f else (done.toFloat() / total).coerceIn(0f, 1f) }, Modifier.fillMaxWidth())
+            Text(stringResource(R.string.of, Formatter.formatShortFileSize(context, done), Formatter.formatShortFileSize(context, total)), style = MaterialTheme.typography.bodySmall)
+        }
+        return
+    }
+    if (b.duplicates.isEmpty()) return if (b.loading) Unit else Message(stringResource(R.string.no_duplicates))
+    val wasted = remember(b.duplicates) { b.duplicates.sumOf { it.files[0].size.toLong() * (it.files.size - 1) } }
+    LazyColumn(Modifier.fillMaxSize(), state) {
+        item { Text(stringResource(R.string.duplicates_about, Formatter.formatShortFileSize(context, wasted)), Modifier.padding(16.dp, 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        for (group in b.duplicates) {
+            val files = group.files
+            item("group ${files[0].path}", "group") {
+                val none = files.all { it.path in b.selection }
+                Text(
+                    if (none) stringResource(R.string.duplicates_all) else pluralStringResource(R.plurals.same_files, files.size, files.size, Formatter.formatShortFileSize(context, files[0].size.toLong())),
+                    Modifier.padding(16.dp, 16.dp, 16.dp, 4.dp), style = MaterialTheme.typography.titleSmall,
+                    color = if (none) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                )
+            }
+            items(files, { it.path }, { "file" }) { item ->
+                val folder = crumbs(Place.Folder(item.path.substringBeforeLast('/')), b.names).joinToString(" / ") { it.name }
+                FileRow(b, item, if (item === files[0]) stringResource(R.string.oldest, folder) else folder)
+            }
+        }
+    }
+}
+
 @Composable
 fun Heading(text: Int) =
     Text(stringResource(text), Modifier.padding(16.dp, 16.dp, 16.dp, 8.dp), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
@@ -557,18 +644,19 @@ private fun Mark(b: Browser, key: String, modifier: Modifier = Modifier) {
 private fun Rows(b: Browser, state: LazyListState) {
     val place = b.place
     LazyColumn(Modifier.fillMaxSize(), state) {
-        items(b.items, { it.path }) { item ->
-            ListItem(
-                headlineContent = { Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                supportingContent = { Text(detail(item, place.isGathered), maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                leadingContent = { Preview(item, place !is Place.InArchive, 24.dp, Modifier.size(40.dp), item.path in b.selection) },
-                trailingContent = if (b.selection.isEmpty()) null else ({ Mark(b, item.path) }),
-                colors = rowColors(item.path in b.selection),
-                modifier = Modifier.pick(b, item.path) { b.open(item) },
-            )
-        }
+        items(b.items, { it.path }) { item -> FileRow(b, item, detail(item, place.isGathered)) }
     }
 }
+
+@Composable
+private fun FileRow(b: Browser, item: FileItem, detail: String) = ListItem(
+    headlineContent = { Text(item.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+    supportingContent = { Text(detail, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+    leadingContent = { Preview(item, b.place !is Place.InArchive, 24.dp, Modifier.size(40.dp), item.path in b.selection) },
+    trailingContent = if (b.selection.isEmpty()) null else ({ Mark(b, item.path) }),
+    colors = rowColors(item.path in b.selection),
+    modifier = Modifier.pick(b, item.path) { b.open(item) },
+)
 
 @Composable
 private fun Grid(b: Browser, state: LazyGridState) {

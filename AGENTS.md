@@ -38,6 +38,14 @@ Short rules for a tool that writes code here (and for the person driving it). Th
   (`--directlook`); `rf-launcher` builds the small `directlook.exe` that starts it. The
   macOS app (`macos/`, `crates/rf-mac`) is outside the Windows workspace and builds on a Mac only:
   if you change a public type in a shared crate, search `crates/rf-mac` for its uses.
+- **What has to be fast is Rust.** Reading and walking folders, searching, sorting, comparing, hashing, compressing, converting,
+  sending: all of it lives in the shared crates, on every system. Kotlin and Swift draw the interface, keep its state and talk
+  to their system, and do not loop over files or bytes; if a screen needs such work done, give the bridge (`rf-mobile`,
+  `rf-mac`) a call for it. Look first whether a shared crate already does it.
+- **Idiomatic Rust.** Types that make a wrong state impossible, `Result` and `?` instead of panics, borrowing instead of
+  cloning, iterators (and rayon where the work is large) instead of index loops, clean-up by `Drop`. `unsafe` only at a border to
+  the system, in a small module of its own, with a `SAFETY` comment. `cargo clippy` has nothing to say about new code. Faster
+  but harder to read needs a measurement in the pull request.
 - **Nothing waits on the interface thread.** Disk, shell and network calls run on a background
   executor; a slow or failing part must not freeze or take down another one.
 - **Comments say why**, in plain English, with the issue number, the way the code around them does.

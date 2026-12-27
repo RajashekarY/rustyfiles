@@ -40,15 +40,34 @@ pub fn create_folder(parent: String, name: String) -> Result<String, FsError> {
 pub fn rename(path: String, new_name: String) -> Result<String, FsError> {
     let from = PathBuf::from(path);
     let to = from.with_file_name(valid_name(&new_name)?);
-    let old = fs::symlink_metadata(&from).map_err(|e| FsError::from_io(&from, e))?;
     let _naming = NAMING.lock();
+    move_to_free(&from, &to)?;
+    Ok(to.display().to_string())
+}
+
+/// Renames `from` to `to` if nothing is there. The caller holds `NAMING`.
+pub(crate) fn move_to_free(from: &Path, to: &Path) -> Result<(), FsError> {
+    let old = fs::symlink_metadata(from).map_err(|e| FsError::from_io(from, e))?;
     // Shared storage does not tell upper and lower case apart: "a.txt" is there already when "A.txt" is to become it, but
     // it is the same file. Anything else there would be replaced by the rename without a word.
-    if fs::symlink_metadata(&to).is_ok_and(|m| !same(&m, &old)) {
+    if fs::symlink_metadata(to).is_ok_and(|m| !same(&m, &old)) {
         return Err(FsError::Exists { path: to.display().to_string() });
     }
-    fs::rename(&from, &to).map_err(|e| FsError::from_io(&from, e))?;
-    Ok(to.display().to_string())
+    // For the same reason a change of the letters' case alone does nothing there, and says that it worked: such a name is given
+    // by way of another one.
+    let Some(between) = only_case_differs(from, to).then(|| free_path(to.parent().unwrap_or(to), ".rf-rename.tmp")) else {
+        return fs::rename(from, to).map_err(|e| FsError::from_io(from, e));
+    };
+    fs::rename(from, &between).map_err(|e| FsError::from_io(from, e))?;
+    fs::rename(&between, to).map_err(|e| {
+        fs::rename(&between, from).ok();
+        FsError::from_io(from, e)
+    })
+}
+
+fn only_case_differs(from: &Path, to: &Path) -> bool {
+    let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+    from != to && lower(from) == lower(to)
 }
 
 pub(crate) fn paths(list: Vec<String>) -> Vec<PathBuf> {
@@ -296,7 +315,7 @@ mod tests {
 
     fn done(outcome: JobOutcome) -> (Vec<String>, Vec<Failure>) {
         match outcome {
-            JobOutcome::Finished { made, failures } => (made, failures),
+            JobOutcome::Finished { made, failures, .. } => (made, failures),
             other => panic!("{other:?}"),
         }
     }

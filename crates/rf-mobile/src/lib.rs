@@ -16,21 +16,28 @@ use rf_core::sort::{SortDir, SortKey, SortSpec};
 uniffi::setup_scaffolding!();
 
 mod archive;
+mod convert;
+mod decode;
+mod duplicates;
 // (the same calls for every app on UniFFI: one file, the Mac app's)
 #[path = "../../rf-mac/src/ferry.rs"]
 mod ferry;
 mod job;
 mod kind;
 mod ops;
+mod renaming;
 mod scan;
 mod search;
 mod text;
 mod trash;
 
 pub use archive::{Archive, ArchiveError, ArchiveFormat, is_archive, start_compress, start_extract};
+pub use convert::{ConvertOptions, ConvertTarget, Quality, convert_targets, start_convert};
+pub use duplicates::{DuplicateGroup, Duplicates};
 pub use job::{Failure, Job, JobOutcome, JobProgress};
 pub use kind::FileKind;
 pub use ops::{create_folder, rename, start_copy, start_move};
+pub use renaming::{LetterCase, NamePair, NewName, RenameRule, Renamed, Renaming, rename_all};
 pub use scan::{Contents, KindTotal, Scan, measure};
 pub use search::SearchJob;
 pub use text::TextDoc;

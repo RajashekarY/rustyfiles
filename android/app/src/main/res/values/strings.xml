@@ -25,6 +25,14 @@
     <string name="apps">APK files</string>
     <string name="recent">Recent files</string>
     <string name="largest">Largest files</string>
+    <string name="duplicates">Duplicate files</string>
+    <string name="duplicates_about">Files with the same content, the oldest first in each group. Without the copies there would be %1$s more room.</string>
+    <string name="duplicates_all">No copy would be left of this one</string>
+    <string name="no_duplicates">No file is here twice.</string>
+    <string name="comparing">Comparing files of the same size…</string>
+    <string name="oldest">Oldest  ·  %1$s</string>
+    <string name="of">%1$s of %2$s</string>
+    <string name="select_copies">Select copies</string>
     <string name="favourites">Favourites</string>
     <string name="favourite_add">Add to favourites</string>
     <string name="favourite_remove">Remove from favourites</string>
@@ -83,6 +91,41 @@
     <string name="ferry_gone">That device is not here any more.</string>
     <string name="ferry_problem">Devices cannot be found just now: %1$s</string>
 
+    <string name="new_tab">New tab</string>
+    <string name="open_in_tab">Open in new tab</string>
+    <string name="close_tab">Close tab</string>
+
+    <string name="rename_all">Rename all…</string>
+    <string name="rename_count">Number</string>
+    <string name="rename_replace">Replace</string>
+    <string name="rename_add">Add</string>
+    <string name="rename_letters">Letters</string>
+    <string name="rename_pattern">Name</string>
+    <string name="rename_pattern_help">{n} counts, {n:03} counts 001, 002; {name} is the old name, {date} the day of the file.</string>
+    <string name="rename_start">Count from</string>
+    <string name="rename_find">Find</string>
+    <string name="rename_with">Replace with</string>
+    <string name="rename_match_case">Upper and lower case matter</string>
+    <string name="rename_regex">Regular expression</string>
+    <string name="rename_before">Before the name</string>
+    <string name="rename_after">After the name</string>
+    <string name="rename_lower">lower case</string>
+    <string name="rename_upper">UPPER CASE</string>
+    <string name="rename_title">Each Word</string>
+    <string name="rename_whole">The extension too</string>
+
+    <string name="convert">Convert…</string>
+    <string name="convert_to">Convert to</string>
+    <string name="convert_quality">Quality</string>
+    <string name="quality_high">High</string>
+    <string name="quality_medium">Medium</string>
+    <string name="quality_small">Small file</string>
+    <string name="convert_size">Longest side</string>
+    <string name="size_original">Original</string>
+    <string name="convert_details">Keep the details</string>
+    <string name="convert_details_about">Date, camera and place of a photo, title and artist of a song</string>
+    <string name="convert_beside">The new files are put beside the old ones, which stay.</string>
+
     <string name="back">Back</string>
     <string name="more">More</string>
     <string name="search">Search</string>
@@ -139,6 +182,7 @@
     <string name="job_delete">Deleting</string>
     <string name="job_extract">Extracting</string>
     <string name="job_compress">Compressing</string>
+    <string name="job_convert">Converting</string>
     <string name="job_channel">Copying and other work</string>
 
     <plurals name="ferry_choose">
@@ -148,6 +192,18 @@
     <plurals name="ferry_received">
         <item quantity="one">%1$d item from %2$s is in your downloads</item>
         <item quantity="other">%1$d items from %2$s are in your downloads</item>
+    </plurals>
+    <plurals name="same_files">
+        <item quantity="one">%1$d file, %2$s</item>
+        <item quantity="other">%1$d files, %2$s each</item>
+    </plurals>
+    <plurals name="renamed">
+        <item quantity="one">%1$d item renamed</item>
+        <item quantity="other">%1$d items renamed</item>
+    </plurals>
+    <plurals name="converted">
+        <item quantity="one">%1$d file made</item>
+        <item quantity="other">%1$d files made</item>
     </plurals>
     <plurals name="files">
         <item quantity="one">%1$d file</item>

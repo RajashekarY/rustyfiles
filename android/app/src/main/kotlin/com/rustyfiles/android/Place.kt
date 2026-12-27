@@ -22,13 +22,16 @@ sealed interface Place {
 
     data object Largest : Place
 
+    /** Files with the same content. */
+    data object Duplicates : Place
+
     data class Kind(val kind: FileKind) : Place
 
     /** The folder [path] by what takes the space in it. */
     data class Usage(val path: String) : Place
 
     /** Its files come from many folders. */
-    val isGathered get() = this is Search || this is Kind || this == Recent || this == Largest
+    val isGathered get() = this is Search || this is Kind || this == Recent || this == Largest || this == Duplicates
 
     /** What is shown comes from the scan of the storages. */
     val isScanned get() = this is Kind || this == Recent || this == Largest || this is Usage
@@ -45,7 +48,7 @@ fun crumbs(place: Place, volumes: List<Pair<String, String>>): List<Crumb> = whe
     is Place.InArchive -> crumbs(Place.Folder(place.file.substringBeforeLast('/')), volumes) +
         below(place.inner, Crumb(place.file.last(), place.copy(inner = ""))) { place.copy(inner = it) }
     is Place.Search -> crumbs(Place.Folder(place.root), volumes)
-    Place.Home, Place.Trash, Place.Ferry, Place.Recent, Place.Largest, is Place.Kind -> emptyList()
+    Place.Home, Place.Trash, Place.Ferry, Place.Recent, Place.Largest, Place.Duplicates, is Place.Kind -> emptyList()
 }
 
 private fun folders(at: String, volumes: List<Pair<String, String>>, place: (String) -> Place): List<Crumb> {

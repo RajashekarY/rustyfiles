@@ -33,7 +33,7 @@ pub struct FontFiles {
     pub cjk: Vec<Vec<u8>>,
 }
 
-/// The fonts the system has: Segoe UI with Consolas on Windows, else Arial or DejaVu where they are. `None` when no usable regular
+/// The fonts the system has: Segoe UI with Consolas on Windows, else Arial, DejaVu or Roboto where they are. `None` when no usable regular
 /// font was found.
 pub fn system_fonts() -> Option<FontFiles> {
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
@@ -43,15 +43,17 @@ pub fn system_fonts() -> Option<FontFiles> {
         }
     }
     dirs.extend(
-        ["C:/Windows/Fonts", "/Library/Fonts", "/System/Library/Fonts/Supplemental", "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/dejavu", "/usr/share/fonts/truetype/droid"].iter().map(std::path::PathBuf::from),
+        ["C:/Windows/Fonts", "/Library/Fonts", "/System/Library/Fonts/Supplemental", "/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/dejavu", "/usr/share/fonts/truetype/droid", "/system/fonts"].iter().map(std::path::PathBuf::from),
     );
     let read = |name: &str| -> Option<Vec<u8>> {
         dirs.iter().find_map(|d| std::fs::read(d.join(name)).ok()).filter(|b| is_truetype(b))
     };
-    const FAMILIES: [[&str; 4]; 3] = [
+    const FAMILIES: [[&str; 4]; 4] = [
         ["segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"],
         ["arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"],
         ["DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSans-Oblique.ttf", "DejaVuSans-BoldOblique.ttf"],
+        // (Android's; the newer ones have all styles in the first file, and the text comes out regular)
+        ["Roboto-Regular.ttf", "Roboto-Bold.ttf", "Roboto-Italic.ttf", "Roboto-BoldItalic.ttf"],
     ];
     for fam in FAMILIES {
         if let Some(regular) = read(fam[0]) {
@@ -60,7 +62,7 @@ pub fn system_fonts() -> Option<FontFiles> {
                 bold: read(fam[1]),
                 italic: read(fam[2]),
                 bold_italic: read(fam[3]),
-                mono: ["consola.ttf", "cour.ttf", "DejaVuSansMono.ttf"].iter().find_map(|n| read(n)),
+                mono: ["consola.ttf", "cour.ttf", "DejaVuSansMono.ttf", "DroidSansMono.ttf"].iter().find_map(|n| read(n)),
                 symbols: ["seguisym.ttf", "DejaVuSans.ttf"].iter().find_map(|n| read(n)),
                 // one for Chinese and Japanese, one for Korean, which the first has no letters of
                 cjk: [&["msyh.ttc", "simsun.ttc", "msgothic.ttc", "DroidSansFallbackFull.ttf"][..], &["malgun.ttf"][..]]
